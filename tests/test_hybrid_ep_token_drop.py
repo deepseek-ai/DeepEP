@@ -27,12 +27,22 @@ torch.cuda.manual_seed(SEED)
 torch.cuda.manual_seed_all(SEED)
 
 
-def init_tensor(hidden_dim: int, seq_len: int, num_of_experts: int):
+def init_tensor(hidden_dim: int, seq_len: int, num_of_experts: int, skewed: bool = False):
     hidden = torch.randn(seq_len, hidden_dim, device="cuda", dtype=torch.bfloat16)
     token_ids = torch.arange(seq_len, device="cuda")
-    # Balanced round-robin routing, so every local expert of every rank receives
-    # the same number of tokens and the capacity below is exceeded everywhere.
-    expert_ids = token_ids % num_of_experts
+    if skewed:
+        # Uneven routing: expert e of every rank receives a share that grows with e, the
+        # counts are not multiples of PAD_MULTIPLE and the last local expert of the last
+        # rank receives nothing. Every rank still exceeds the capacity below.
+        weights = torch.arange(1, num_of_experts + 1, device="cuda", dtype=torch.float64)
+        weights[-1] = 0
+        bounds = torch.cumsum(weights / weights.sum(), dim=0) * seq_len
+        expert_ids = torch.searchsorted(bounds, token_ids.to(torch.float64), right=True)
+        expert_ids = expert_ids.clamp(max=num_of_experts - 2)
+    else:
+        # Balanced round-robin routing, so every local expert of every rank receives
+        # the same number of tokens and the capacity below is exceeded everywhere.
+        expert_ids = token_ids % num_of_experts
 
     routing_map = torch.zeros(seq_len, num_of_experts, device="cuda", dtype=torch.bool)
     routing_map[token_ids, expert_ids] = True
@@ -48,8 +58,11 @@ def test_token_drop(
     num_of_experts: int,
     with_probs: bool,
     fuse_permute_dispatch: bool,
+    skewed: bool = False,
 ):
-    hidden, probs, routing_map = init_tensor(HIDDEN_DIM, NUM_TOKENS_PER_RANK, num_of_experts)
+    hidden, probs, routing_map = init_tensor(
+        HIDDEN_DIM, NUM_TOKENS_PER_RANK, num_of_experts, skewed
+    )
 
     # Balanced top-1 routing sends NUM_TOKENS_PER_RANK tokens to every rank. Give
     # the permuted token buffer half of that, so the tail local experts of every
@@ -57,7 +70,7 @@ def test_token_drop(
     num_permuted_tokens = ((NUM_TOKENS_PER_RANK // 2) // PAD_MULTIPLE) * PAD_MULTIPLE
     assert num_permuted_tokens > 0, "NUM_TOKENS_PER_RANK is too small to trigger token drop."
 
-    context = f"(with_probs={with_probs}, fused={fuse_permute_dispatch})"
+    context = f"(with_probs={with_probs}, fused={fuse_permute_dispatch}, skewed={skewed})"
 
     (
         dispatched_hidden,
@@ -86,8 +99,23 @@ def test_token_drop(
     )
     torch.cuda.synchronize()
 
+    # On overflow the flag is the padded token count the rank needed: every rank routes the
+    # same map, so a local expert receives world_size times its column sum, and each expert
+    # is rounded up to PAD_MULTIPLE. A rank whose tokens all fitted reports 0.
     overflow_flag = handle[-1]
-    assert overflow_flag.item() != 0, f"Token drop was not triggered {context}"
+    rank = dist.get_rank()
+    local_valid = routing_map.sum(dim=0).to(torch.int64)[
+        rank * NUM_LOCAL_EXPERTS : (rank + 1) * NUM_LOCAL_EXPERTS
+    ] * dist.get_world_size()
+    required_tokens = int((torch.div(local_valid + PAD_MULTIPLE - 1, PAD_MULTIPLE, rounding_mode="floor") * PAD_MULTIPLE).sum().item())
+    expected_flag = required_tokens if required_tokens > num_permuted_tokens else 0
+    assert overflow_flag.item() == expected_flag, (
+        f"Expected overflow flag {expected_flag} (padded tokens needed {required_tokens}, "
+        f"budget {num_permuted_tokens}), got {overflow_flag.item()} on rank {rank} {context}"
+    )
+    all_fitted = torch.tensor([expected_flag == 0], device="cuda", dtype=torch.int32)
+    dist.all_reduce(all_fitted, op=dist.ReduceOp.MIN)
+    assert all_fitted.item() == 0, f"No rank overflowed, the test did not exercise token drop {context}"
 
     assert torch.isfinite(combined_hidden.float()).all(), \
         f"Combined hidden has non-finite values {context}"
@@ -108,7 +136,7 @@ def test_token_drop(
             f"Dropped token probs must be combined to zero {context}"
 
     num_dropped = int(dropped.sum().item())
-    fused_str = "fused" if fuse_permute_dispatch else "non-fused"
+    fused_str = ("fused" if fuse_permute_dispatch else "non-fused") + (", skewed" if skewed else "")
     if dist.get_rank() == 0:
         print(
             f"  token drop (with_probs={with_probs}, {fused_str}): PASS "
@@ -133,8 +161,9 @@ def test_main(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
                 num_local_experts=NUM_LOCAL_EXPERTS,
                 use_fp8=False,
             )
-            test_token_drop(buffer, num_of_experts, with_probs, fuse_permute_dispatch)
-            dist.barrier()
+            for skewed in [False, True]:
+                test_token_drop(buffer, num_of_experts, with_probs, fuse_permute_dispatch, skewed)
+                dist.barrier()
 
     dist.barrier()
     dist.destroy_process_group()
