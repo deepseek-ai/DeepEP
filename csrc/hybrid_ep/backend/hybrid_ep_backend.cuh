@@ -5479,7 +5479,16 @@ __global__ void scan(const void* input_routing_data,  // bool* (TOPK==0) or int1
         if(previous_experts_acc_plus_current_expert_valid_tokens <= local_experts_tokens_limit){
           *token_drop_triggered = 0;
         }else{
-          *token_drop_triggered = 1;
+          // Report how many rows this rank needed instead of a bare 1: the padded token count
+          // of all local experts. It is positive, so a caller that tests the flag against 0
+          // behaves as before, and a caller with a static budget can size the next attempt
+          // from it. The sum is formed in 64 bits and saturates at INT_MAX.
+          int64_t current_expert_padded_tokens =
+              (int64_t(current_expert_valid_tokens) + LOCAL_EXPERTS_PADDING_SIZE - 1) /
+              LOCAL_EXPERTS_PADDING_SIZE * LOCAL_EXPERTS_PADDING_SIZE;
+          int64_t required_tokens = int64_t(previous_experts_acc) + current_expert_padded_tokens;
+          *token_drop_triggered =
+              required_tokens > 0x7fffffffLL ? 0x7fffffff : static_cast<int>(required_tokens);
         }
       }
     }

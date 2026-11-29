@@ -99,7 +99,7 @@ Dispatch tokens to target experts. Use `dispatch_with_permute` for integrated pe
 | `non_blocking` | `bool` | Skip sync, use GPU-side metadata (default: False) |
 | `fuse_permute_dispatch` | `bool` | Fuse permute into the dispatch kernel (default: False) |
 
-> **Non-blocking Mode:** When `non_blocking=True`, stream synchronizations are skipped. Output buffer is sized by `num_permuted_tokens`; overflow sets `overflow_flag=True` and drops excess tokens. In non-blocking mode, `num_dispatched_tokens_tensor` and `tokens_per_expert` are GPU tensors; otherwise they reside in CPU pinned memory.
+> **Non-blocking Mode:** When `non_blocking=True`, stream synchronizations are skipped. Output buffer is sized by `num_permuted_tokens`; overflow drops excess tokens and sets `overflow_flag` to the padded token count this rank needed (0 when everything fitted). In non-blocking mode, `num_dispatched_tokens_tensor` and `tokens_per_expert` are GPU tensors; otherwise they reside in CPU pinned memory.
 
 **Outputs:**
 | Return | `dispatch` | `dispatch_with_permute` |
@@ -170,7 +170,7 @@ handle = (
     num_of_tokens_per_rank,      # [8] int: Group-uniform token-slot count
     config,                      # [9] HybridEpConfigInstance: Runtime configuration
     num_of_valid_tokens,         # [10] int: Real local token count (== hidden.size(0))
-    overflow_flag,               # [11] Tensor: Buffer overflow indicator; kept last for handle[-1]
+    overflow_flag,               # [11] Tensor: 0, or the padded token count needed on overflow; kept last for handle[-1]
 )
 ```
 
@@ -455,7 +455,7 @@ For CUDA graph capture, `non_blocking=True` allows users to provide an estimated
 ```
 
 **Output behavior**:
-- **Overflow** (actual > estimated): Excess tokens are dropped, `overflow_flag = True`
+- **Overflow** (actual > estimated): Excess tokens are dropped, `overflow_flag` holds the padded token count this rank needed (the sum over its local experts of the token count rounded up to `pad_multiple`), so the caller can size `num_permuted_tokens` for a retry
 - **Underflow** (actual ≤ estimated): Trailing portion contains garbage data, use `tokens_per_expert` to find valid ranges
 
 ---
