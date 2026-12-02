@@ -16,7 +16,7 @@
 namespace deep_ep::ep {
 
 template <bool kUseCFTCounted,
-          bool kIsScaleupNVLink,
+          bool kIsScaleupNVLink, bool kUseSentinelDispatch,
           bool kDoCPUSync,
           bool kReuseSlotIndices,
           int kNumSMs,
@@ -53,6 +53,10 @@ dispatch_impl(
 
     EP_STATIC_ASSERT(kNumCounterGroups == (kUseCFTCounted ? 8 : 0), "Counted arrivals require eight groups");
     EP_STATIC_ASSERT(not kUseCFTCounted or kIsScaleupNVLink, "Counted arrivals require NVLink");
+    EP_STATIC_ASSERT(not kUseSentinelDispatch or kIsScaleupNVLink, "Sentinel requires direct NVLink");
+    EP_STATIC_ASSERT(not (kUseCFTCounted and kUseSentinelDispatch), "Arrival protocols are mutually exclusive");
+    EP_STATIC_ASSERT(not kUseSentinelDispatch or kResetSenderSlotsEarly,
+                     "Sentinel and ordinary fallback calls must share the early slot-reset policy");
 
     // Utils
     const auto sm_idx = static_cast<int>(blockIdx.x), thread_idx = static_cast<int>(threadIdx.x);
@@ -105,6 +109,58 @@ dispatch_impl(
             }
             __syncthreads();
         }
+    }
+
+    // Poison the full receive capacity for every source rank. Per-rank input
+    // token counts are not required to match, so the local num_tokens is not a
+    // safe upper bound for slots written by a peer.
+    if constexpr (kUseSentinelDispatch) {
+        const auto token_layout = layout::TokenLayout(
+            kNumHiddenBytes, kNumSFPacks * sizeof(sf_pack_t), kNumTopk, true);
+        const auto sentinel_recv_buffer = layout::BufferLayout<false>(
+            token_layout, kNumRanks, kNumMaxTokensPerRank, buffer);
+        if (warp_idx >= kNumNotifyWarps) {
+            const auto dispatch_warp_idx = warp_idx - kNumNotifyWarps;
+            const auto poison_token = layout::BufferLayout<true>(
+                token_layout, kNumDispatchWarps, 1,
+                math::advance_ptr<int>(smem, kNumSmemBytesForNotify))
+                .get_rank_buffer(dispatch_warp_idx).get_token_buffer(0);
+            const auto num_vecs_per_token = token_layout.get_num_bytes<false>() / sizeof(int4);
+            auto poison_vecs = static_cast<int4*>(poison_token.get_base_ptr());
+            const auto sentinel = ptx::dispatch_sentinel();
+            for (int vec_idx = lane_idx; vec_idx < num_vecs_per_token; vec_idx += 32)
+                poison_vecs[vec_idx] = sentinel;
+            ptx::tma_store_fence();
+            __syncwarp();
+
+            const auto global_dispatch_warp_idx =
+                sm_idx * kNumDispatchWarps + dispatch_warp_idx;
+            const auto num_global_dispatch_warps = kNumSMs * kNumDispatchWarps;
+            constexpr int64_t kNumSlotsToPoison =
+                static_cast<int64_t>(kNumRanks) * kNumMaxTokensPerRank;
+            for (int64_t slot_idx = global_dispatch_warp_idx;
+                 slot_idx < kNumSlotsToPoison;
+                 slot_idx += num_global_dispatch_warps) {
+                const auto source_rank_idx = static_cast<int>(slot_idx / kNumMaxTokensPerRank);
+                const auto source_token_idx = static_cast<int>(slot_idx % kNumMaxTokensPerRank);
+                const auto dst_ptr = sentinel_recv_buffer
+                    .get_rank_buffer(source_rank_idx).get_token_buffer(source_token_idx).get_base_ptr();
+                if (ptx::elect_one_sync())
+                    ptx::tma_store_1d(dst_ptr, poison_token.get_base_ptr(),
+                                      token_layout.get_num_bytes<false>());
+                ptx::tma_store_commit();
+                ptx::tma_store_wait();
+            }
+            __syncwarp();
+
+            // Token assembly does not overwrite all alignment padding. Clear
+            // the staging buffer so padding cannot retain the sentinel.
+            const auto zero = make_int4(0, 0, 0, 0);
+            for (int vec_idx = lane_idx; vec_idx < num_vecs_per_token; vec_idx += 32)
+                poison_vecs[vec_idx] = zero;
+            __syncwarp();
+        }
+        cooperative_groups::this_grid().sync();
     }
 
     // Barrier without TMA store flush, without prologue grid sync
@@ -527,10 +583,12 @@ dispatch_impl(
     }
 
     if constexpr (not kUseCFTCounted) {
-        // Barrier to ensure data arrival
-        comm::gpu_barrier<kIsScaleupNVLink, 1, kNumRanks,
-                          kNumSMs, kNumThreads, kNumQPs, kNumTimeoutCycles, comm::kDispatchTag1, true, true, false>(
-            gin, workspace_layout.get_barrier_signals(), 0, rank_idx, sm_idx, thread_idx);
+        if constexpr (not kUseSentinelDispatch) {
+            // Barrier to ensure data arrival
+            comm::gpu_barrier<kIsScaleupNVLink, 1, kNumRanks,
+                              kNumSMs, kNumThreads, kNumQPs, kNumTimeoutCycles, comm::kDispatchTag1, true, true, false>(
+                gin, workspace_layout.get_barrier_signals(), 0, rank_idx, sm_idx, thread_idx);
+        }
 
         // Noncounted consumers retain the original trigger after data arrival.
         cudaTriggerProgrammaticLaunchCompletion();
@@ -542,7 +600,7 @@ dispatch_impl(
 
     // Clean atomic counters
     EP_STATIC_ASSERT(kNumRanks <= kNumThreads, "Insufficient threads");
-    if (not kResetSenderSlotsEarly and not kReuseSlotIndices and sm_idx == 0 and thread_idx < kNumRanks)
+    if (not kUseSentinelDispatch and not kResetSenderSlotsEarly and not kReuseSlotIndices and sm_idx == 0 and thread_idx < kNumRanks)
         workspace_layout.get_scaleup_atomic_sender_counter()[thread_idx] = 0;
 }
 

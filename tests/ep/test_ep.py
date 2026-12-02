@@ -523,6 +523,65 @@ def test_dispatch_combine(buffer: deep_ep.EPBuffer, args: argparse.Namespace):
     dist_print('', once_in_node=True)
 
 
+@torch.inference_mode()
+def test_dispatch_combine_cuda_graph(buffer: deep_ep.EPBuffer, args: argparse.Namespace):
+    """Catch stale payloads across replays with changing data and uncached routes."""
+    assert not args.allow_hybrid_mode, 'This graph regression uses a single NVLink domain'
+    rank, num_ranks = dist.get_rank(), dist.get_world_size()
+    num_sms = buffer.get_theoretical_num_sms(args.num_experts, args.num_topk) if args.num_sms == 0 else args.num_sms
+    num_qps = buffer.get_theoretical_num_qps(num_sms) if args.num_qps == 0 else args.num_qps
+    dist_print(f'CUDA Graph launch: SMs={num_sms}, QPs={num_qps}', once_in_node=True)
+    num_tokens = max(1, args.num_tokens - rank)
+    x = torch.empty((num_tokens, args.hidden), dtype=torch.bfloat16, device='cuda')
+    topk_idx = torch.empty((num_tokens, args.num_topk), dtype=deep_ep.topk_idx_t, device='cuda')
+    topk_weights = torch.empty((num_tokens, args.num_topk), dtype=torch.float32, device='cuda')
+
+    def update_inputs(iteration):
+        x.fill_((rank + iteration) % 8 + 1)
+        scores = torch.rand((num_tokens, args.num_experts), device='cuda')
+        topk_idx.copy_(scores.topk(args.num_topk, dim=-1).indices)
+        if args.masked_ratio:
+            topk_idx.masked_fill_(torch.rand_like(topk_weights) < args.masked_ratio, -1)
+        topk_weights.copy_(torch.rand_like(topk_weights))
+        topk_weights.masked_fill_(topk_idx < 0, 0)
+
+    def roundtrip():
+        recv_x, _, recv_weights, handle, _ = buffer.dispatch(
+            x=x, topk_idx=topk_idx, topk_weights=topk_weights,
+            num_experts=args.num_experts, num_max_tokens_per_rank=args.num_tokens,
+            do_expand=False, do_cpu_sync=False, num_sms=num_sms, num_qps=num_qps)
+        output, weights, _ = buffer.combine(
+            x=recv_x, topk_weights=recv_weights, handle=handle, num_sms=num_sms, num_qps=num_qps)
+        return output, weights, recv_x, handle
+
+    update_inputs(0)
+    for _ in range(3):
+        roundtrip()
+    torch.cuda.synchronize()
+    dist.barrier()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        output, weights, recv_x, handle = roundtrip()
+
+    for iteration in range(args.cuda_graph_replays):
+        update_inputs(iteration)
+        graph.replay()
+        torch.cuda.synchronize()
+        # Each selected peer returns one copy, even if several experts are on it.
+        dst_ranks = topk_idx // (args.num_experts // num_ranks)
+        copies = sum((dst_ranks == peer).any(dim=1).int() for peer in range(num_ranks))
+        assert torch.equal(output, x * copies[:, None]), f'Stale combine payload at replay {iteration}'
+        assert torch.equal(weights, topk_weights), f'Stale routing weights at replay {iteration}'
+        count = handle.psum_num_recv_tokens_per_scaleup_rank[-1].item()
+        src_ranks = handle.recv_src_metadata[:count, 0] // args.num_tokens
+        expected_recv = ((src_ranks + iteration) % 8 + 1).to(torch.bfloat16)
+        assert torch.equal(recv_x[:count], expected_recv[:, None].expand(-1, args.hidden)), \
+            f'Stale dispatch payload at replay {iteration}'
+        # No rank may start poisoning the shared buffer while a peer checks it.
+        dist.barrier()
+    dist_print(f'CUDA Graph: {args.cuda_graph_replays} changing-input replays passed', once_in_node=True)
+
+
 # noinspection PyUnboundLocalVariable,PyShadowingNames
 @torch.inference_mode()
 def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
@@ -548,7 +607,10 @@ def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
                    once_in_node=True)
 
     # Test MoE kernels
-    test_dispatch_combine(buffer, args)
+    if args.cuda_graph_replays:
+        test_dispatch_combine_cuda_graph(buffer, args)
+    else:
+        test_dispatch_combine(buffer, args)
 
     # Pressure tests
     for seed in range(int(1e9) if args.do_pressure_test else 0):
@@ -593,6 +655,7 @@ if __name__ == '__main__':
     parser.add_argument('--deterministic', action='store_true', help='Use deterministic algorithm')
 
     # Test settings
+    parser.add_argument('--cuda-graph-replays', type=int, default=0, help='Test graph replay with changing payloads and routes')
     parser.add_argument('--seed', type=int, default=0, help='Default seed for pressure tests')
     parser.add_argument('--skip-check', action='store_true', help='Whether to skip correctness checks')
     parser.add_argument('--skip-perf-test', action='store_true', help='Whether to skip performance tests')

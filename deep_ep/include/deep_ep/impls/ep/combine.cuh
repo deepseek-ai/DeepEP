@@ -15,7 +15,7 @@
 namespace deep_ep::ep {
 
 template <bool kUseCFTCounted,
-          bool kIsScaleupNVLink,
+          bool kIsScaleupNVLink, bool kUseSentinelCombine,
           bool kUseExpandedLayout, bool kAllowMultipleReduction,
           int kNumSMs, int kNumWarps,
           int kNumRanks,
@@ -42,6 +42,9 @@ combine_impl(nv_bfloat16* x,
              const int num_combined_tokens, const int num_epilogue_blocks) {
     EP_STATIC_ASSERT(kNumCounterGroups == (kUseCFTCounted ? 8 : 0), "Counted arrivals require eight groups");
     EP_STATIC_ASSERT(not kUseCFTCounted or kIsScaleupNVLink, "Counted arrivals require NVLink");
+    EP_STATIC_ASSERT(not kUseSentinelCombine or (kIsScaleupNVLink and not kUseExpandedLayout),
+                     "Payload Sentinel combine requires direct NVLink and unexpanded input");
+    EP_STATIC_ASSERT(not (kUseCFTCounted and kUseSentinelCombine), "Arrival protocols are mutually exclusive");
 
     // Utils
     const auto sm_idx = static_cast<int>(blockIdx.x);
@@ -118,6 +121,44 @@ combine_impl(nv_bfloat16* x,
             }
             __syncthreads();
         }
+    }
+
+    // Poison the local receive payloads before the cross-rank entry barrier.
+    // The payload itself is the completion signal: senders only issue data
+    // stores, while the dependent epilogue polls each 16-byte vector.
+    if constexpr (kUseSentinelCombine) {
+        const auto num_vecs_per_token =
+            token_layout.get_num_bytes<false>() / sizeof(int4);
+        auto poison_vecs = static_cast<int4*>(tma_buffer.get_base_ptr());
+        const auto sentinel = ptx::dispatch_sentinel();
+        for (int vec_idx = lane_idx; vec_idx < num_vecs_per_token;
+             vec_idx += 32)
+            poison_vecs[vec_idx] = sentinel;
+        ptx::tma_store_fence();
+        __syncwarp();
+
+        const auto num_global_warps = kNumSMs * kNumWarps;
+        const auto num_slots_to_poison =
+            static_cast<int64_t>(kNumTokensInLayout) *
+            num_combined_tokens;
+        for (int64_t slot_idx = global_warp_idx;
+             slot_idx < num_slots_to_poison;
+             slot_idx += num_global_warps) {
+            const auto source_idx = slot_idx % kNumTokensInLayout;
+            const auto token_idx = slot_idx / kNumTokensInLayout;
+            const auto dst_ptr = recv_buffer
+                .get_rank_buffer(source_idx)
+                .get_token_buffer(token_idx)
+                .get_base_ptr();
+            if (ptx::elect_one_sync())
+                ptx::tma_store_1d(
+                    dst_ptr, tma_buffer.get_base_ptr(),
+                    token_layout.get_num_bytes<false>());
+            ptx::tma_store_commit();
+            ptx::tma_store_wait();
+        }
+        __syncwarp();
+        cooperative_groups::this_grid().sync();
     }
 
     // Full barrier to ensure the remote buffer is available
@@ -389,11 +430,13 @@ combine_impl(nv_bfloat16* x,
             flush_pending_counted_send();
         __syncwarp();
 
-    } else {
+    } else if constexpr (not kUseSentinelCombine) {
         // Final barrier to ensure data arrival
         comm::gpu_barrier<kIsScaleupNVLink, 1, kNumRanks,
                           kNumSMs, kNumThreads, kNumQPs, kNumTimeoutCycles, comm::kCombineTag1, true, true, false>(
             gin, workspace_layout.get_barrier_signals(), 0, rank_idx, sm_idx, thread_idx);
+    } else {
+        cudaTriggerProgrammaticLaunchCompletion();
     }
 }
 

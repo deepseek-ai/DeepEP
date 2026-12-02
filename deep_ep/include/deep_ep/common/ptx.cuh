@@ -429,6 +429,28 @@ __forceinline__ __device__ int4 ldg(const int4* ptr) {
     return __ldg(ptr);
 }
 
+__forceinline__ __device__ int4 dispatch_sentinel() {
+    // Four distinct quiet-NaN payloads make accidental 128-bit collisions
+    // substantially less likely than repeating a single scalar sentinel.
+    return make_int4(0x7fc00001, static_cast<int>(0xffc00002u),
+                     0x7fc00003, static_cast<int>(0xffc00004u));
+}
+
+__forceinline__ __device__ bool equal(const int4& lhs, const int4& rhs) {
+    return lhs.x == rhs.x and lhs.y == rhs.y and lhs.z == rhs.z and lhs.w == rhs.w;
+}
+
+__forceinline__ __device__ int4 ld_global_v4_u32(const int4* ptr) {
+    EP_DEVICE_ASSERT(reinterpret_cast<uintptr_t>(ptr) % sizeof(int4) == 0);
+    int4 value;
+    asm volatile(
+        "ld.global.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];"
+        : "=r"(value.x), "=r"(value.y), "=r"(value.z), "=r"(value.w)
+        : "l"(ptr)
+        : "memory");
+    return value;
+}
+
 template <typename dtype_t>
 __forceinline__ __device__ void st_with_ge_pred(dtype_t* ptr, dtype_t value, const int& lhs = 1, const int& rhs = 0) {
     EP_STATIC_ASSERT(sizeof(dtype_t) == 4, "Invalid data type");

@@ -400,6 +400,8 @@ Set runtime variables before importing `deep_ep` and creating buffers. Flags use
 | `EP_BUFFER_DEBUG` | Unset | Set to `1` to print initialization, topology, buffer-size, and SM-estimation diagnostics. Leave unset to disable all diagnostics; Python-side checks also treat the string `"0"` as enabled. |
 | `EP_SUPPRESS_NCCL_CHECK` | `0` | Skip the import-time checks for duplicate NCCL libraries and binary equality with the selected installation. Does not bypass the C++ device-communicator compatibility checks. |
 | `EP_AVOID_RECORD_STREAM` | `0` | For EP and bucket operations, retain tensors in the completion event instead of calling `record_stream`. Keep the event alive until communication has completed. |
+| `EP_USE_SENTINEL_DISPATCH` | `0` | Use payload Sentinel polling for EP dispatch in a single direct-NVLink domain. Set identically on all ranks. |
+| `EP_USE_SENTINEL_COMBINE` | `0` | Use cooperative payload Sentinel polling for non-expanded EP combine in a single direct-NVLink domain. Falls back when shared memory cannot fit one warp per source plus a leader warp. Set identically on all ranks. |
 | `EP_REUSE_NCCL_COMM` | `1` | Reuse the PyTorch process group's NCCL communicator when its backend exposes `_comm_ptr`; otherwise create a DeepEP-managed communicator. |
 | `EP_DEFAULT_RDMA_SL` | Unset | Set the Gin traffic class/service level when the buffer's `sl_idx` is not supplied. If both are unset, use NCCL's default. |
 | `EP_OVERRIDE_RDMA_SL` | Unset | Override both `EP_DEFAULT_RDMA_SL` and the buffer's `sl_idx`. |
@@ -530,4 +532,85 @@ This code repository is released under [the MIT License](LICENSE).
       publisher = {GitHub},
       howpublished = {\url{https://github.com/deepseek-ai/DeepEP}},
 }
+```
+
+### Payload Sentinel EP path
+
+The two opt-in Sentinel paths poison receive slots with a 16-byte value, publish
+payloads without the final cross-rank arrival barrier, and poll coherent loads
+in the dependent PDL epilogue. Dispatch stages whole tokens with cooperating
+warps, issues a bounded batch of independent vector reads before checking
+readiness, and retries only unready vectors. Its next-iteration entry barrier
+protects staging reuse, so a separate exit barrier is unnecessary.
+
+For capacities of at least sixteen tokens per rank, up to eight source slots,
+and at most sixteen warps per CTA, combine assigns one warp to each 256-element
+hidden slice. It batches source reads, keeps ready
+vectors in registers, and reduces directly into a small TMA output staging
+buffer. At capacities of 256 or more, 512-element slices use vectorized direct
+stores instead. The ready fast path skips timeout initialization. Larger source/warp
+configurations and smaller capacities retain the cooperative shared-input implementation, whose slice
+count adapts to token capacity and available resources. Each slice writes a
+disjoint hidden range, so no cross-SM reduction is required. Routing weights
+are written only by the first slice. The source reduction order, bias order,
+and BF16 two-source bypass match the ordinary path. Producer-side poisoning
+and publication protocols are unchanged by these epilogue optimizations.
+
+Configure the same switches on every rank **before buffer construction and graph
+capture**, and keep them fixed until any deferred epilogue completes. Captured
+graphs retain the selected specialization. Both switches default to disabled.
+An eligible Sentinel switch takes precedence over automatic counted-write
+selection for that operation. Other operations retain the existing counted or
+ordinary selection. Unsupported Sentinel layouts/topologies also retain that
+selection. `EP_USE_COUNTED_OPS=force` cannot be combined with either Sentinel
+switch; buffer construction rejects that configuration on all ranks.
+Neither Sentinel switch restores the final GPU barrier based on token count,
+and Sentinel does not require counted-write support. For an explicit comparison:
+
+| Mode | `EP_USE_COUNTED_OPS` | `EP_USE_SENTINEL_DISPATCH` | `EP_USE_SENTINEL_COMBINE` |
+| --- | --- | --- | --- |
+| Ordinary baseline | `0` | `0` | `0` |
+| Existing counted selection | `1` (automatic) or `force` | `0` | `0` |
+| Sentinel dispatch and combine | `0` | `1` | `1` |
+
+Direct-NVLink dispatches use the same entry-time slot-allocator reset for all
+three paths, including ordinary calls when counted endpoints are disabled.
+This prevents stale slot indices when switches change between uncaptured calls
+on a persistent buffer. Switches must remain identical across ranks.
+
+This port does not enable the reference implementation's ring buffering,
+double buffering, or barrierless-dispatch extensions.
+
+Hidden slicing improves small-batch parallelism rather than increasing the SM
+count: for hidden 7168 and two tokens, 256-element slices provide 56 independent
+tasks instead of two whole-token tasks. Larger token counts can still be slower
+with Sentinel; compare the complete main-to-epilogue span for the intended workload.
+
+The replay stress test changes payloads, routes, and weights between graph
+replays, including signed random payloads and varying FP8 scales. Its reference
+uses the original source order and BF16 two-source bypass, and also checks bias,
+masked routes, empty ranks, and several top-k values:
+
+```bash
+EP_DISABLE_GIN=1 python tests/ep/test_sentinel_combine_replay.py --replays 32
+```
+
+Payload signaling assumes no actual 16-byte payload vector equals the poison
+pattern (`7fc00001 ffc00002 7fc00003 ffc00004` as four 32-bit words), and that
+combine routing weights are finite (NaNs are used as unready values). Padding
+in dispatch staging tokens is cleared before publication. The vector comparison
+also assumes a partially updated vector cannot be accepted as ready. The 16-byte
+load width alone is not a CUDA/PTX guarantee of atomic remote visibility.
+
+Example correctness and changing-input graph regressions on eight NVLink GPUs:
+
+```bash
+EP_DISABLE_GIN=1 EP_USE_COUNTED_OPS=0 EP_USE_SENTINEL_DISPATCH=1 EP_USE_SENTINEL_COMBINE=1 \
+  python tests/ep/test_ep.py --num-processes 8 --num-tokens 16 \
+  --allow-hybrid-mode 0 --allow-multiple-reduction 0 --skip-perf-test
+
+EP_DISABLE_GIN=1 EP_USE_COUNTED_OPS=0 EP_USE_SENTINEL_DISPATCH=1 EP_USE_SENTINEL_COMBINE=1 \
+  python tests/ep/test_ep.py --num-processes 8 --num-tokens 128 \
+  --allow-hybrid-mode 0 --allow-multiple-reduction 0 \
+  --cuda-graph-replays 30 --masked-ratio 0.2
 ```

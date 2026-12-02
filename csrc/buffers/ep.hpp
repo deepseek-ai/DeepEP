@@ -601,12 +601,19 @@ public:
             channel_linked_list_ptr = channel_linked_list->data_ptr<int>();
         }
 
+        const bool use_sentinel_dispatch =
+            get_env<int>("EP_USE_SENTINEL_DISPATCH", 0) != 0 and
+            context->num_scaleout_ranks == 1 and context->is_scaleup_nvlink;
+        EP_HOST_ASSERT((not use_sentinel_dispatch or not force_cft_counted) and
+                       "Sentinel dispatch and forced counted writes are mutually exclusive");
+
         const auto counted_dispatch_buffer_bytes = get_dispatch_buffer_size(
             num_max_tokens_per_rank, hidden, num_sf_packs, num_topk, x.element_size(),
             context->num_scaleout_ranks, context->num_scaleup_ranks,
             context->is_scaleup_nvlink, true);
         // The capacity is team-consistent even when token counts differ across ranks.
         const bool use_cft_counted_dispatch =
+            not use_sentinel_dispatch and
             supports_counted_scaleup() and
             is_counted_scaleup_ready() and
             (force_cft_counted or num_max_tokens_per_rank <= kCFTCountedDispatchMaxTokensPerRank) and
@@ -634,6 +641,11 @@ public:
 
         const int num_counter_groups = use_cft_counted_dispatch ? 8 : 0;
         const auto num_epilogue_sms = jit->device.get_num_sms();
+        // Use one allocator epoch policy for counted, Sentinel, and ordinary
+        // calls on this buffer. A Sentinel call does not reset slots at exit,
+        // so a later ordinary call must not depend on an exit reset.
+        const bool reset_sender_slots_early = is_counted_scaleup_ready() or
+            (context->num_scaleout_ranks == 1 and context->is_scaleup_nvlink);
 
         // Do dispatch into the buffers (with SM limitation)
         launch_dispatch(x.data_ptr(), sf_ptr,
@@ -657,9 +669,9 @@ public:
                         num_sms, num_channels_per_sm,
                         num_smem_bytes,
                         num_qps, context->num_gpu_timeout_cycles,
-                        cached_mode, do_cpu_sync,
+                        cached_mode, do_cpu_sync, use_sentinel_dispatch,
                         use_cft_counted_dispatch, counted_scaleup_le_ids,
-                        num_epilogue_sms, num_counter_groups, is_counted_scaleup_ready(),
+                        num_epilogue_sms, num_counter_groups, reset_sender_slots_early,
                         comm_stream);
 
         // For tensor recording
@@ -821,7 +833,7 @@ public:
                                           num_channels,
                                           do_expand, cached_mode,
                                           do_zero_padding,
-                                          use_cft_counted_dispatch, context->num_gpu_timeout_cycles, num_counter_groups,
+                                          use_cft_counted_dispatch, use_sentinel_dispatch, context->num_gpu_timeout_cycles, num_counter_groups,
                                           stream);
 
             auto result = pybind11::make_tuple(
@@ -944,11 +956,26 @@ public:
         const auto compute_stream = stream_control_prologue(previous_event, allocate_on_comm_stream);
         const auto comm_stream = comm::get_comm_stream();
 
+        // Retain the reference's conservative eligibility guard; the JIT
+        // epilogue may pack source warps into several groups of hidden slices.
+        const int num_sentinel_sources = allow_multiple_reduction ?
+            std::min(context->num_scaleup_ranks, num_topk) : num_topk;
+        const auto sentinel_output_layout = get_combine_token_layout(hidden, sizeof(nv_bfloat16), 0);
+        const int num_epilogue_warps = std::min<int>(
+            jit->device.get_num_smem_bytes() / sentinel_output_layout.get_num_bytes<false>(), 32);
+        const bool use_sentinel_combine =
+            get_env<int>("EP_USE_SENTINEL_COMBINE", 0) != 0 and
+            context->num_scaleout_ranks == 1 and context->is_scaleup_nvlink and
+            not use_expanded_layout and num_epilogue_warps >= num_sentinel_sources + 1;
+        EP_HOST_ASSERT((not use_sentinel_combine or not force_cft_counted) and
+                       "Sentinel combine and forced counted writes are mutually exclusive");
+
         const auto counted_combine_buffer_bytes = get_combine_buffer_size(
             num_max_tokens_per_rank, hidden, num_topk,
             context->num_scaleout_ranks, context->num_scaleup_ranks,
             context->is_scaleup_nvlink, allow_multiple_reduction, true);
         const bool use_cft_counted_combine =
+            not use_sentinel_combine and
             supports_counted_scaleup() and
             is_counted_scaleup_ready() and
             context->num_scaleout_ranks == 1 and
@@ -1014,7 +1041,7 @@ public:
             context->is_scaleup_nvlink,
             num_sms, jit->device.get_num_smem_bytes(),
             num_channels,
-            use_expanded_layout, allow_multiple_reduction,
+            use_expanded_layout, allow_multiple_reduction, use_sentinel_combine,
             use_cft_counted_combine, counted_scaleup_le_ids,
             num_epilogue_sms, num_counter_groups,
             comm_stream);
@@ -1058,7 +1085,7 @@ public:
                                            num_epilogue_sms,
                                            jit->device.get_num_smem_bytes(),
                                            use_expanded_layout, allow_multiple_reduction,
-                                           use_cft_counted_combine, context->num_gpu_timeout_cycles, num_counter_groups,
+                                           use_cft_counted_combine, use_sentinel_combine, context->num_gpu_timeout_cycles, num_counter_groups,
                                            stream);
 
             if (tensors_to_record_opt.has_value()) {

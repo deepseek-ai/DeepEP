@@ -44,10 +44,13 @@ static void* launch_combine(void* x,
                             const int& num_sms, const int& num_smem_bytes,
                             const int& num_channels,
                             const bool& use_expanded_layout, const bool& allow_multiple_reduction,
+                            const bool& use_sentinel_combine,
                             const bool& use_cft_counted,
                             uint32_t* counted_scaleup_le_ids,
                             const int& num_epilogue_sms, const int& num_counter_groups,
                             const at::cuda::CUDAStream& stream) {
+    EP_HOST_ASSERT(not (use_cft_counted and use_sentinel_combine));
+
     // Maximize shared memory utilization
     const auto token_layout = get_combine_token_layout(hidden, sizeof(nv_bfloat16), num_topk);
     auto num_warps = std::min(num_smem_bytes / token_layout.get_num_bytes<true>(), 32);
@@ -102,8 +105,8 @@ static void* launch_combine(void* x,
     std::string header_name, func_name;
     if (num_scaleout_ranks == 1) {
         header_name = "combine";
-        func_name = std::format("combine_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>",
-                                use_cft_counted, is_scaleup_nvlink,
+        func_name = std::format("combine_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>",
+                                use_cft_counted, is_scaleup_nvlink, use_sentinel_combine,
                                 use_expanded_layout, allow_multiple_reduction,
                                 num_sms,
                                 num_threads / 32,
@@ -199,7 +202,7 @@ static void launch_combine_reduce_epilogue(void* combined_x,
                                            const int& scaleout_rank_idx, const int& scaleup_rank_idx,
                                            const int& num_sms, const int& num_smem_bytes,
                                            const bool& use_expanded_layout, const bool& allow_multiple_reduction,
-                                           const bool& use_cft_counted, const int64_t& num_timeout_cycles, const int& num_counter_groups,
+                                           const bool& use_cft_counted, const bool& use_sentinel_combine, const int64_t& num_timeout_cycles, const int& num_counter_groups,
                                            const at::cuda::CUDAStream& stream) {
     // Maximize shared memory utilization
     // Too many warps may cause performance degrade, so we limit into 1024
@@ -215,9 +218,9 @@ static void launch_combine_reduce_epilogue(void* combined_x,
 #include <deep_ep/impls/ep/combine_reduce_epilogue.cuh>
 
 static void __instantiate_kernel() {{
-    auto ptr = reinterpret_cast<void*>(&deep_ep::ep::combine_reduce_epilogue_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
+    auto ptr = reinterpret_cast<void*>(&deep_ep::ep::combine_reduce_epilogue_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
 }}
-)", use_cft_counted, use_expanded_layout, allow_multiple_reduction,
+)", use_cft_counted, use_sentinel_combine, use_expanded_layout, allow_multiple_reduction,
         num_sms, num_threads / 32,
         num_scaleout_ranks, num_scaleup_ranks,
         hidden,

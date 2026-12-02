@@ -7,10 +7,11 @@
 #include <deep_ep/impls/ep/epilogue_ready.cuh>
 
 #include <deep_ep/impls/ep/combine_utils.cuh>
+#include <deep_ep/impls/ep/combine_sentinel_epilogue.cuh>
 
 namespace deep_ep::ep {
 
-template <bool kUseCFTCounted, bool kUseExpandedLayout, bool kAllowMultipleReduction,
+template <bool kUseCFTCounted, bool kUseSentinelCombine, bool kUseExpandedLayout, bool kAllowMultipleReduction,
           int kNumSMs, int kNumWarps,
           // TODO: merge these two variables into one (ensure the whole file does not contain "scaleup")
           int kNumScaleoutRanks, int kNumScaleupRanks,
@@ -33,6 +34,16 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
                              void* bias_0, void* bias_1,
                              const int num_combined_tokens,
                              const int scaleout_rank_idx, const int scaleup_rank_idx) {
+    EP_STATIC_ASSERT(not (kUseCFTCounted and kUseSentinelCombine), "Arrival protocols are mutually exclusive");
+    if constexpr (kUseSentinelCombine) {
+        combine_sentinel_reduce_epilogue<true, kUseExpandedLayout, kAllowMultipleReduction,
+            kNumSMs, kNumWarps, kNumScaleoutRanks, kNumScaleupRanks,
+            kHidden, kNumMaxTokensPerRank, kNumExperts, kNumTopk, kNumTimeoutCycles>(
+            combined_x, combined_topk_weights, combined_topk_idx, recv_buffer,
+            bias_0, bias_1, num_combined_tokens, scaleout_rank_idx, scaleup_rank_idx);
+        return;
+    }
+
     constexpr int kNumExpertsPerScaleout = kNumExperts / kNumScaleoutRanks;
     constexpr int kNumExpertsPerRank = kNumExperts / (kNumScaleupRanks * kNumScaleoutRanks);
     EP_STATIC_ASSERT(kNumExperts % (kNumScaleupRanks * kNumScaleoutRanks) == 0, "Invalid number of experts or ranks");

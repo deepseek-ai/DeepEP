@@ -53,11 +53,13 @@ static void launch_dispatch(void* x, void* sf,
                             const int& num_smem_bytes,
                             const int& num_qps, const int64_t& num_timeout_cycles,
                             const bool& cached_mode,
-                            const bool& do_cpu_sync,
+                            const bool& do_cpu_sync, const bool& use_sentinel_dispatch,
                             const bool& use_cft_counted,
                             uint32_t* counted_scaleup_le_ids,
                             const int& num_epilogue_sms, const int& num_counter_groups, const bool& reset_sender_slots_early,
                             const at::cuda::CUDAStream& stream) {
+    EP_HOST_ASSERT(not (use_cft_counted and use_sentinel_dispatch));
+
     // Cached mode does not support expert token counting
     if (cached_mode)
         EP_HOST_ASSERT(cumulative_local_expert_recv_stats == nullptr);
@@ -112,6 +114,9 @@ static void launch_dispatch(void* x, void* sf,
             EP_HOST_ASSERT(num_dispatch_warps > 0 and
                            "Insufficient shared memory for counted direct dispatch");
         }
+        // Bound the Sentinel sender wave as in the reference implementation.
+        if (use_sentinel_dispatch)
+            num_dispatch_warps = std::min(num_dispatch_warps, math::ceil_div(512, num_sms));
         num_threads = (num_notify_warps + num_dispatch_warps) * 32;
     } else {
         // Hybrid kernels
@@ -124,8 +129,8 @@ static void launch_dispatch(void* x, void* sf,
     std::string header_name, func_name;
     if (num_scaleout_ranks == 1) {
         header_name = "dispatch";
-        func_name = std::format("dispatch_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>",
-            use_cft_counted, is_scaleup_nvlink,
+        func_name = std::format("dispatch_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>",
+            use_cft_counted, is_scaleup_nvlink, use_sentinel_dispatch,
             do_cpu_sync,
             reuse_slot_indices,
             num_sms,
@@ -222,7 +227,7 @@ static void launch_dispatch_copy_epilogue(void* buffer, void* workspace,
                                           const int& num_channels,
                                           const bool& do_expand, const bool& cached_mode,
                                           const bool& do_zero_padding,
-                                          const bool& use_cft_counted, const int64_t& num_timeout_cycles, const int& num_counter_groups,
+                                          const bool& use_cft_counted, const bool& use_sentinel_dispatch, const int64_t& num_timeout_cycles, const int& num_counter_groups,
                                           const at::cuda::CUDAStream& stream) {
     // Maximize shared memory utilization
     const auto token_layout = layout::TokenLayout(num_hidden_bytes, num_sf_packs * sizeof(sf_pack_t), num_topk, true);
@@ -234,9 +239,9 @@ static void launch_dispatch_copy_epilogue(void* buffer, void* workspace,
 #include <deep_ep/impls/ep/dispatch_copy_epilogue.cuh>
 
 static void __instantiate_kernel() {{
-    auto ptr = reinterpret_cast<void*>(&deep_ep::ep::dispatch_copy_epilogue_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
+    auto ptr = reinterpret_cast<void*>(&deep_ep::ep::dispatch_copy_epilogue_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
 }}
-)", use_cft_counted, do_expand, cached_mode, do_zero_padding,
+)", use_cft_counted, do_expand, cached_mode, do_zero_padding, use_sentinel_dispatch,
         num_sms, num_channels, num_warps,
         num_scaleout_ranks, num_scaleup_ranks,
         num_hidden_bytes, num_sf_packs,

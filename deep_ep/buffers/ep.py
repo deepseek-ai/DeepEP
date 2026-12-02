@@ -381,12 +381,22 @@ class EPBuffer(BufferBase):
     def _setup_counted_scaleup(self) -> None:
         # `EP_USE_COUNTED_DISPATCH` is kept as a compatibility alias for existing scripts.
         mode = os.environ.get('EP_USE_COUNTED_OPS', os.environ.get('EP_USE_COUNTED_DISPATCH', '1'))
+        sentinel_modes = tuple(os.environ.get(name, '0') for name in
+                               ('EP_USE_SENTINEL_DISPATCH', 'EP_USE_SENTINEL_COMBINE'))
         local_supported = self.runtime.supports_counted_scaleup()
         settings = [None] * self.num_ranks
-        dist.all_gather_object(settings, (mode, local_supported), self.group)
+        dist.all_gather_object(settings, (mode, local_supported, sentinel_modes), self.group)
         modes = [item[0] for item in settings]
         if any(value not in ('0', '1', 'force') for value in modes) or len(set(modes)) != 1:
             raise RuntimeError(f'EP_USE_COUNTED_OPS must be 0, 1, or force and identical across ranks: {modes}')
+        sentinel_by_rank = [item[2] for item in settings]
+        if (any(value not in ('0', '1') for pair in sentinel_by_rank for value in pair) or
+                len(set(sentinel_by_rank)) != 1):
+            raise RuntimeError('EP_USE_SENTINEL_DISPATCH and EP_USE_SENTINEL_COMBINE must be 0 or 1 '
+                               f'and identical across ranks: {sentinel_by_rank}')
+        if mode == 'force' and '1' in sentinel_modes:
+            raise RuntimeError('Sentinel and forced counted writes are mutually exclusive; '
+                               'set EP_USE_COUNTED_OPS to 0 or 1 when enabling Sentinel')
         if mode == '0':
             return
         supported_by_rank = [item[1] for item in settings]

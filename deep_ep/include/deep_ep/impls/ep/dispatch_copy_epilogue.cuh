@@ -1,5 +1,6 @@
 #pragma once
 
+#include <deep_ep/comm/barrier.cuh>
 #include <deep_ep/common/compiled.cuh>
 #include <deep_ep/common/math.cuh>
 #include <deep_ep/common/ptx.cuh>
@@ -10,7 +11,7 @@
 
 namespace deep_ep::ep {
 
-template <bool kUseCFTCounted, bool kDoExpand, bool kCachedMode, bool kDoZeroPadding,
+template <bool kUseCFTCounted, bool kDoExpand, bool kCachedMode, bool kDoZeroPadding, bool kPollSentinel,
           // NOTES: this channel concept only applies for scale-out ranks
           int kNumSMs, int kNumChannels, int kNumWarps,
           int kNumScaleoutRanks, int kNumScaleupRanks,
@@ -37,10 +38,19 @@ dispatch_copy_epilogue_impl(void* buffer, void* workspace,
                             const int scaleout_rank_idx, const int scaleup_rank_idx) {
     EP_STATIC_ASSERT(kNumCounterGroups == (kUseCFTCounted ? 8 : 0), "Counted arrivals require eight groups");
 
+    EP_STATIC_ASSERT(not (kUseCFTCounted and kPollSentinel), "Arrival protocols are mutually exclusive");
+
     // Utils
     const auto sm_idx = static_cast<int>(blockIdx.x), thread_idx = static_cast<int>(threadIdx.x);
     const auto warp_idx = ptx::get_warp_idx(), lane_idx = ptx::get_lane_idx();
-    const auto global_warp_idx = warp_idx * kNumSMs + sm_idx;
+    constexpr int kNumSentinelDecodeWarps = kNumWarps >= 8 ? 8 : (kNumWarps >= 4 ? 4 : 1);
+    constexpr int kNumSentinelDecodeGroups = kNumWarps / kNumSentinelDecodeWarps;
+    const auto sentinel_group_idx = warp_idx / kNumSentinelDecodeWarps;
+    const auto sentinel_warp_idx = warp_idx % kNumSentinelDecodeWarps;
+    const auto logical_worker_idx = kPollSentinel ? sentinel_group_idx : warp_idx;
+    const auto num_logical_workers = kPollSentinel ? kNumSentinelDecodeGroups : kNumWarps;
+    const auto global_warp_idx = logical_worker_idx * kNumSMs + sm_idx;
+    EP_STATIC_ASSERT(not kPollSentinel or kNumScaleoutRanks == 1, "Sentinel requires a single NVLink domain");
 
     // For top-k index transformations
     constexpr int kNumExpertsPerRank = kNumExperts / kNumRanks;
@@ -51,13 +61,13 @@ dispatch_copy_epilogue_impl(void* buffer, void* workspace,
     extern __shared__ __align__(kNumTMAAlignmentBytes) int8_t smem[];
     const auto token_layout = layout::TokenLayout(kNumHiddenBytes, kNumSFPacks * sizeof(sf_pack_t), kNumTopk, true);
     const auto tma_buffer = layout::BufferLayout<true>(token_layout, kNumWarps, 1, smem)
-        .get_rank_buffer(warp_idx).get_token_buffer(0);
+        .get_rank_buffer(logical_worker_idx).get_token_buffer(0);
     const auto scaleup_buffer = layout::BufferLayout<false>(token_layout, kNumScaleupRanks, kNumScaleoutRanks * kNumMaxTokensPerRank, buffer);
 
     // Init TMA
     ptx::arrival_phase phase = 0;
     const auto mbarrier_ptr = tma_buffer.get_mbarrier_ptr();
-    if (ptx::elect_one_sync())
+    if ((not kPollSentinel or sentinel_warp_idx == 0) and ptx::elect_one_sync())
         ptx::mbarrier_init_with_fence(mbarrier_ptr, 1);
     __syncwarp();
 
@@ -77,11 +87,16 @@ dispatch_copy_epilogue_impl(void* buffer, void* workspace,
     if (num_recv_tokens == kNumMaxTokensPerRank * kNumRanks)
         num_recv_tokens = psum_num_recv_tokens_per_scaleup_rank[kNumScaleupRanks - 1];
 
+    if constexpr (kPollSentinel) {
+        if (warp_idx >= kNumSentinelDecodeGroups * kNumSentinelDecodeWarps)
+            return;
+    }
+
     // Current rank indices should be maintained
     int current_rank_idx = -1, stored_psum_num_recv_tokens;
     int current_rank_start = 0, current_rank_end = 0;
     #pragma unroll
-    for (int i = global_warp_idx; i < num_recv_tokens; i += kNumWarps * kNumSMs) {
+    for (int i = global_warp_idx; i < num_recv_tokens; i += num_logical_workers * kNumSMs) {
         // Calculate token index in the buffer
         while (i >= current_rank_end) {
             current_rank_idx += 1;
@@ -109,20 +124,81 @@ dispatch_copy_epilogue_impl(void* buffer, void* workspace,
         ptx::tma_store_wait();
         __syncwarp();
 
-        // Issue TMA loads
-        // Including all stuffs: data, SF, top-k metadata
-        if (ptx::elect_one_sync()) {
+        // Helpers must wait for the leader's previous TMA read before reusing staging.
+        if constexpr (kPollSentinel)
+            ptx::named_barrier<kNumSentinelDecodeWarps * 32>(sentinel_group_idx + 1);
+
+        // In sentinel mode, multiple warps poll disjoint 16-byte vectors and
+        // copy them into the logical worker's shared staging token.
+        if constexpr (kPollSentinel) {
+            const auto num_vecs = tma_buffer.get_num_bytes<false>() / sizeof(int4);
+            const auto src_vecs = static_cast<const int4*>(buffer_token.get_base_ptr());
+            auto dst_vecs = static_cast<int4*>(tma_buffer.get_base_ptr());
+            const auto group_thread_idx = sentinel_warp_idx * 32 + lane_idx;
+            const auto sentinel = ptx::dispatch_sentinel();
+            constexpr int kMetadataBytes = kNumTopk * (sizeof(int) + sizeof(float)) +
+                (1 + kNumTopk) * sizeof(int);
+            constexpr int kTokenBytes = math::constexpr_align<int>(
+                kNumHiddenBytes + math::constexpr_align<int>(kNumSFPacks * sizeof(sf_pack_t), kNumTMAAlignmentBytes) +
+                math::constexpr_align<int>(kMetadataBytes, kNumTMAAlignmentBytes), kNumRDMAAlignmentBytes);
+            constexpr int kFullPollIters = math::constexpr_ceil_div<int>(kTokenBytes / sizeof(int4), kNumSentinelDecodeWarps * 32);
+            constexpr int kPollIters = kFullPollIters < 4 ? kFullPollIters : 4;
+            for (int poll_base = 0; poll_base < num_vecs; poll_base += kPollIters * kNumSentinelDecodeWarps * 32) {
+                int4 values[kPollIters] = {};
+                #pragma unroll
+                for (int j = 0; j < kPollIters; ++j) {
+                    const int vec = poll_base + group_thread_idx + j * kNumSentinelDecodeWarps * 32;
+                    if (vec < num_vecs)
+                        values[j] = ptx::ld_global_v4_u32(src_vecs + vec);
+                }
+                unsigned int pending = 0;
+                #pragma unroll
+                for (int j = 0; j < kPollIters; ++j)
+                    if (ptx::equal(values[j], sentinel))
+                        pending |= 1u << j;
+                if (pending) {
+                    comm::timeout_while<kNumTimeoutCycles>([&](const bool& last) {
+                        #pragma unroll
+                        for (int j = 0; j < kPollIters; ++j) {
+                            if (pending & (1u << j)) {
+                                const int vec = poll_base + group_thread_idx + j * kNumSentinelDecodeWarps * 32;
+                                values[j] = ptx::ld_global_v4_u32(src_vecs + vec);
+                                if (not ptx::equal(values[j], sentinel))
+                                    pending &= ~(1u << j);
+                            }
+                        }
+                        if (last and pending)
+                            printf("DeepEP batched dispatch Sentinel timeout: rank %d source %d token %d pending %u\n",
+                                rank_idx, current_rank_idx, i - current_rank_start, pending);
+                        return pending == 0;
+                    });
+                }
+                #pragma unroll
+                for (int j = 0; j < kPollIters; ++j) {
+                    const int vec = poll_base + group_thread_idx + j * kNumSentinelDecodeWarps * 32;
+                    if (vec < num_vecs)
+                        dst_vecs[vec] = values[j];
+                }
+            }
+        } else if (ptx::elect_one_sync()) {
             ptx::tma_load_1d(tma_buffer.get_base_ptr(), buffer_token.get_base_ptr(),
                              mbarrier_ptr, tma_buffer.get_num_bytes<false>());
             ptx::mbarrier_arrive_and_set_tx(mbarrier_ptr, tma_buffer.get_num_bytes<false>());
         }
         __syncwarp();
 
+        if constexpr (kPollSentinel) {
+            ptx::named_barrier<kNumSentinelDecodeWarps * 32>(sentinel_group_idx + 1);
+            if (sentinel_warp_idx != 0)
+                continue;
+        }
+
         // Load target expert indices separately to tolerate TMA load latency
         EP_STATIC_ASSERT(kNumTopk <= 32, "Too many top-k selections");
         int dst_expert_idx = -1;
         if (lane_idx < kNumTopk)
-            dst_expert_idx = buffer_token.get_topk_idx_ptr()[lane_idx];
+            dst_expert_idx = kPollSentinel ?
+                tma_buffer.get_topk_idx_ptr()[lane_idx] : buffer_token.get_topk_idx_ptr()[lane_idx];
         __syncwarp();
 
         // Validate target expert indices and store for non-expand mode
@@ -148,7 +224,7 @@ dispatch_copy_epilogue_impl(void* buffer, void* workspace,
         __syncwarp();
 
         // Wait for TMA arrival
-        if (ptx::elect_one_sync())
+        if (not kPollSentinel and ptx::elect_one_sync())
             ptx::mbarrier_wait_and_flip_phase(mbarrier_ptr, phase);
         __syncwarp();
 
@@ -158,6 +234,10 @@ dispatch_copy_epilogue_impl(void* buffer, void* workspace,
                 channel_linked_list[tma_buffer.get_linked_list_idx_ptr()[master_src_topk_idx]] = i;
             __syncwarp();
         }
+
+        // Publish the synchronous shared-memory writes to the TMA proxy.
+        if constexpr (kPollSentinel)
+            ptx::tma_store_fence();
 
         // Issue TMA stores for data
         if (kDoExpand ? (dst_tensor_idx >= 0) : ptx::elect_one_sync()) {
@@ -230,6 +310,8 @@ dispatch_copy_epilogue_impl(void* buffer, void* workspace,
                 recv_src_metadata[i * kMetadataStride + 2 + lane_idx] = dst_tensor_idx;
             __syncwarp();
         }
+        // The next iteration's entry barrier waits for the leader's TMA
+        // read before helpers reuse shared staging; no exit barrier is needed.
     }
 
     // Maintain linked list's ending
@@ -251,6 +333,11 @@ dispatch_copy_epilogue_impl(void* buffer, void* workspace,
             }
             __syncwarp();
         }
+    }
+
+    if constexpr (kPollSentinel) {
+        if (sentinel_warp_idx != 0)
+            return;
     }
 
     // Zero padding: clear the alignment gaps between experts in the expanded output
@@ -344,7 +431,7 @@ dispatch_copy_epilogue_impl(void* buffer, void* workspace,
             __syncwarp();
 
             // Try to fill the next one
-            pad_idx += kNumSMs * kNumWarps;
+            pad_idx += kNumSMs * num_logical_workers;
         }
     }
 

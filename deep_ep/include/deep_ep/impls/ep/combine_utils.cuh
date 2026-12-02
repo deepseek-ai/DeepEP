@@ -53,7 +53,7 @@ void compute_topk_slots(int (&topk_slot_idx)[kNumValidTopk], uint32_t mask,
 }
 
 template <int kHiddenVec, int kUnrollFactor, int kNumExpectedTopk,
-          bool kCoherentLoads = false, int kNumValidTopk,
+          bool kCoherentLoads = false, bool kSourceIsShared = false, int kNumValidTopk,
           typename vec_t, typename get_src_buffer_ptr_func_t, typename wait_buffer_func_t>
 __device__ __forceinline__
 void combine_reduce(const int& lane_idx, int (&topk_slot_idx)[kNumValidTopk],
@@ -62,7 +62,9 @@ void combine_reduce(const int& lane_idx, int (&topk_slot_idx)[kNumValidTopk],
                     const wait_buffer_func_t& wait_buffer_func,
                     vec_t* bias_0 = nullptr, vec_t* bias_1 = nullptr) {
     const auto load = [](const vec_t* ptr, int lhs = 1, int rhs = 0) {
-        if constexpr (kCoherentLoads) {
+        if constexpr (kSourceIsShared) {
+            return lhs >= rhs ? *ptr : vec_t{};
+        } else if constexpr (kCoherentLoads) {
             static_assert(sizeof(vec_t) == sizeof(int4));
             return ptx::ld_global_with_ge_pred(ptr, lhs, rhs);
         } else {
