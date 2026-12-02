@@ -159,11 +159,33 @@ static void launch_combine_reduce_epilogue(void* combined_x,
                                            const bool& use_expanded_layout, const bool& allow_multiple_reduction,
                                            const bool& use_fp32_output,
                                            const at::cuda::CUDAStream& stream) {
-    // Maximize shared memory utilization
-    // Too many warps may cause performance degrade, so we limit into 1024
-    const auto output_elem_size = use_fp32_output ? sizeof(float) : sizeof(nv_bfloat16);
-    const auto token_layout = layout::TokenLayout(hidden * output_elem_size, 0, 0, false);
-    const auto num_warps = std::min<int>(num_smem_bytes / token_layout.get_num_bytes<false>(), 32);
+    // For low/medium batch sizes, launch zero-SMEM chunk-parallel warps (`1` warp/CTA when tasks fit in one SM wave,
+    // `8` warps/CTA up to 128 tokens) so all SMs parallelize across hidden chunks without stack spills.
+    // For large batch sizes, keep the full-SMEM TMA path with max warp occupancy.
+    const int num_chunks_128 = static_cast<int>((hidden * sizeof(nv_bfloat16)) / 128);
+    const int num_tasks_128 = std::max(1, num_combined_tokens) * num_chunks_128;
+    const bool use_direct_store = num_combined_tokens <= 1024;
+
+    int num_warps = 32;
+    int grid_sms = num_sms;
+    int launch_smem_bytes = num_smem_bytes;
+    if (use_direct_store) {
+        launch_smem_bytes = 0;
+        if (num_tasks_128 <= num_sms) {
+            num_warps = 1;
+            grid_sms = num_tasks_128;
+        } else if (num_combined_tokens <= 128) {
+            num_warps = 8;
+            grid_sms = num_sms;
+        } else {
+            num_warps = 4;
+            grid_sms = num_sms * 4;
+        }
+    } else {
+        const auto output_elem_size = use_fp32_output ? sizeof(float) : sizeof(nv_bfloat16);
+        const auto token_layout = layout::TokenLayout(hidden * output_elem_size, 0, 0, false);
+        num_warps = std::min<int>(num_smem_bytes / token_layout.get_num_bytes<false>(), 32);
+    }
     const auto num_threads = num_warps * 32;
 
     // Compile
@@ -171,10 +193,10 @@ static void launch_combine_reduce_epilogue(void* combined_x,
 #include <deep_ep/impls/ep/combine_reduce_epilogue.cuh>
 
 static void __instantiate_kernel() {{
-    auto ptr = reinterpret_cast<void*>(&deep_ep::ep::combine_reduce_epilogue_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
+    auto ptr = reinterpret_cast<void*>(&deep_ep::ep::combine_reduce_epilogue_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
 }}
-)", use_expanded_layout, allow_multiple_reduction, use_fp32_output,
-        num_sms, num_threads / 32,
+)", use_expanded_layout, allow_multiple_reduction, use_fp32_output, use_direct_store,
+        num_sms, num_warps,
         num_scaleout_ranks, num_scaleup_ranks,
         hidden,
         num_max_tokens_per_rank,
@@ -184,8 +206,8 @@ static void __instantiate_kernel() {{
     jit->launch(
         kernel, {
             .stream = stream.stream(),
-            .num_smem_bytes = num_smem_bytes,
-            .grid_dim = dim3(num_sms, 1, 1),
+            .num_smem_bytes = launch_smem_bytes,
+            .grid_dim = dim3(grid_sms, 1, 1),
             .block_dim = dim3(num_threads, 1, 1),
             .enable_pdl = true,
         },
