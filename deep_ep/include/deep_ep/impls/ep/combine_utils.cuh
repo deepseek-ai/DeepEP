@@ -175,4 +175,211 @@ void combine_reduce(const int& lane_idx, int (&topk_slot_idx)[kNumValidTopk],
     }
 }
 
+template <bool kOutputFP32, int kUnrollFactor, int kNumElemsPerVec, typename vec_t>
+__device__ __forceinline__
+void store_combine_direct_vec(vec_t* dst_buffer_ptr, const int& dst_idx, const float2* reduced_j) {
+    if constexpr (kOutputFP32) {
+        if constexpr (sizeof(vec_t) == 4) {
+            reinterpret_cast<float2*>(dst_buffer_ptr)[dst_idx] = reduced_j[0];
+        } else {
+            constexpr int kNumFloat4 = (kNumElemsPerVec * sizeof(float)) / sizeof(float4);
+            const auto dst_f4 = reinterpret_cast<float4*>(dst_buffer_ptr) + dst_idx * kNumFloat4;
+            #pragma unroll
+            for (int f = 0; f < kNumFloat4; ++ f)
+                dst_f4[f] = make_float4(reduced_j[2 * f].x, reduced_j[2 * f].y,
+                                        reduced_j[2 * f + 1].x, reduced_j[2 * f + 1].y);
+        }
+    } else {
+        vec_t casted_value;
+        auto bf162_view = reinterpret_cast<nv_bfloat162*>(&casted_value);
+        #pragma unroll
+        for (int l = 0; l < kNumElemsPerVec / 2; ++ l)
+            bf162_view[l] = __float22bfloat162_rn(reduced_j[l]);
+        dst_buffer_ptr[dst_idx] = casted_value;
+    }
+}
+
+template <typename vec_t>
+__device__ __forceinline__ vec_t ldg_na_coherent(const vec_t* ptr) {
+#if defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 1000)
+    if constexpr (sizeof(vec_t) == 16) {
+        int4 ret;
+        asm volatile(
+            "ld.L1::no_allocate.global.v4.s32 {%0, %1, %2, %3}, [%4];\n\t"
+            : "=r"(ret.x), "=r"(ret.y), "=r"(ret.z), "=r"(ret.w)
+            : "l"(ptr));
+        return reinterpret_cast<const vec_t&>(ret);
+    } else if constexpr (sizeof(vec_t) == 8) {
+        int2 ret;
+        asm volatile(
+            "ld.L1::no_allocate.global.v2.s32 {%0, %1}, [%2];\n\t"
+            : "=r"(ret.x), "=r"(ret.y)
+            : "l"(ptr));
+        return reinterpret_cast<const vec_t&>(ret);
+    } else if constexpr (sizeof(vec_t) == 4) {
+        uint32_t ret;
+        asm volatile(
+            "ld.L1::no_allocate.global.u32 %0, [%1];\n\t"
+            : "=r"(ret)
+            : "l"(ptr));
+        return reinterpret_cast<const vec_t&>(ret);
+    }
+#endif
+    return *ptr;
+}
+
+template <int kBase, int kBatch, int kUnrollFactor, int kNumValidTopk,
+          typename vec_t, typename get_src_buffer_ptr_func_t>
+__device__ __forceinline__
+void accumulate_slot_batches(const int& lane_idx, const int& iter_i,
+                             const int (&topk_slot_idx)[kNumValidTopk],
+                             const int& num_valid_slots,
+                             float2 (&reduced)[kUnrollFactor * (sizeof(vec_t) / sizeof(nv_bfloat16)) / 2],
+                             const get_src_buffer_ptr_func_t& get_src_buffer_ptr_func) {
+    if constexpr (kBase < kNumValidTopk) {
+        if (kBase >= num_valid_slots)
+            return;
+
+        constexpr int kThisBatch = (kBase + kBatch <= kNumValidTopk) ? kBatch : (kNumValidTopk - kBase);
+        constexpr int kNumElemsPerVec = sizeof(vec_t) / sizeof(nv_bfloat16);
+        vec_t batch_vals[kThisBatch][kUnrollFactor];
+        #pragma unroll
+        for (int b = 0; b < kThisBatch; ++ b) {
+            const int slot = topk_slot_idx[kBase + b];
+            if (kBase + b < num_valid_slots) {
+                const auto src_base_ptr = get_src_buffer_ptr_func(slot);
+                #pragma unroll
+                for (int j = 0; j < kUnrollFactor; ++ j)
+                    batch_vals[b][j] = ldg_na_coherent(src_base_ptr + iter_i * (kUnrollFactor * 32) + j * 32 + lane_idx);
+            }
+        }
+        #pragma unroll
+        for (int b = 0; b < kThisBatch; ++ b) {
+            if (kBase + b < num_valid_slots) {
+                const auto bf162_view = reinterpret_cast<const nv_bfloat162*>(batch_vals[b]);
+                #pragma unroll
+                for (int l = 0; l < kUnrollFactor * kNumElemsPerVec / 2; ++ l)
+                    ptx::accumulate(reduced[l], bf162_view[l]);
+            }
+        }
+        accumulate_slot_batches<kBase + kBatch, kBatch, kUnrollFactor, kNumValidTopk, vec_t>(
+            lane_idx, iter_i, topk_slot_idx, num_valid_slots, reduced, get_src_buffer_ptr_func);
+    }
+}
+
+template <int kHiddenVec, int kUnrollFactor, int kNumValidTopk, bool kOutputFP32,
+          typename vec_t, typename get_src_buffer_ptr_func_t>
+__device__ __forceinline__
+void combine_reduce_direct(const int& lane_idx,
+                           const int (&topk_slot_idx)[kNumValidTopk],
+                           const int& num_valid_slots,
+                           vec_t* dst_buffer_ptr,
+                           const get_src_buffer_ptr_func_t& get_src_buffer_ptr_func,
+                           const vec_t* bias_0 = nullptr,
+                           const vec_t* bias_1 = nullptr) {
+    constexpr int kNumElemsPerVec = sizeof(vec_t) / sizeof(nv_bfloat16);
+    EP_STATIC_ASSERT(kNumElemsPerVec % 2 == 0, "Invalid number of elements");
+    EP_STATIC_ASSERT(kHiddenVec % (kUnrollFactor * 32) == 0, "Invalid unrolling");
+    EP_STATIC_ASSERT(kNumValidTopk > 0, "Invalid top-k");
+
+    // Fast path for empty/masked tokens with no bias
+    if (num_valid_slots == 0 and bias_0 == nullptr and bias_1 == nullptr) {
+        const vec_t zero_vec = {};
+        const float2 zero_f2[kNumElemsPerVec / 2] = {};
+        #pragma unroll 1
+        for (int i = 0; i < kHiddenVec / (kUnrollFactor * 32); ++ i) {
+            #pragma unroll
+            for (int j = 0; j < kUnrollFactor; ++ j) {
+                const int dst_idx = i * (kUnrollFactor * 32) + j * 32 + lane_idx;
+                if constexpr (kOutputFP32) {
+                    store_combine_direct_vec<true, kUnrollFactor, kNumElemsPerVec>(dst_buffer_ptr, dst_idx, zero_f2);
+                } else {
+                    dst_buffer_ptr[dst_idx] = zero_vec;
+                }
+            }
+        }
+        return;
+    }
+
+    // Fast path for 1-2 valid slots without FP32 output or bias
+    if (not kOutputFP32 and bias_0 == nullptr and bias_1 == nullptr and num_valid_slots <= 2) {
+        const auto slot_0 = topk_slot_idx[0];
+        const auto src_base_ptr_0 = get_src_buffer_ptr_func(slot_0);
+        if (num_valid_slots == 1) {
+            #pragma unroll 1
+            for (int i = 0; i < kHiddenVec / (kUnrollFactor * 32); ++ i) {
+                vec_t values_0[kUnrollFactor];
+                #pragma unroll
+                for (int j = 0; j < kUnrollFactor; ++ j)
+                    values_0[j] = ldg_na_coherent(src_base_ptr_0 + i * (kUnrollFactor * 32) + j * 32 + lane_idx);
+                #pragma unroll
+                for (int j = 0; j < kUnrollFactor; ++ j) {
+                    const auto bf162_view = reinterpret_cast<nv_bfloat162*>(&values_0[j]);
+                    const nv_bfloat162 zero_bf162 = {};
+                    #pragma unroll
+                    for (int l = 0; l < kNumElemsPerVec / 2; ++ l)
+                        bf162_view[l] += zero_bf162;
+                    dst_buffer_ptr[i * (kUnrollFactor * 32) + j * 32 + lane_idx] = values_0[j];
+                }
+            }
+        } else {
+            const auto slot_1 = kNumValidTopk == 1 ? -1 : topk_slot_idx[1];
+            const auto src_base_ptr_1 = get_src_buffer_ptr_func(slot_1);
+            #pragma unroll 1
+            for (int i = 0; i < kHiddenVec / (kUnrollFactor * 32); ++ i) {
+                vec_t values_0[kUnrollFactor];
+                vec_t values_1[kUnrollFactor];
+                #pragma unroll
+                for (int j = 0; j < kUnrollFactor; ++ j) {
+                    const int idx = i * (kUnrollFactor * 32) + j * 32 + lane_idx;
+                    values_0[j] = ldg_na_coherent(src_base_ptr_0 + idx);
+                    values_1[j] = ldg_na_coherent(src_base_ptr_1 + idx);
+                }
+                const auto bf162_view_0 = reinterpret_cast<nv_bfloat162*>(values_0);
+                const auto bf162_view_1 = reinterpret_cast<const nv_bfloat162*>(values_1);
+                #pragma unroll
+                for (int j = 0; j < kUnrollFactor; ++ j) {
+                    #pragma unroll
+                    for (int l = 0; l < kNumElemsPerVec / 2; ++ l)
+                        bf162_view_0[j * (kNumElemsPerVec / 2) + l] += bf162_view_1[j * (kNumElemsPerVec / 2) + l];
+                    dst_buffer_ptr[i * (kUnrollFactor * 32) + j * 32 + lane_idx] = values_0[j];
+                }
+            }
+        }
+        return;
+    }
+
+    // Batch multiple valid slot loads to increase memory-level parallelism
+    constexpr int kBatch = (kUnrollFactor == 1 and sizeof(vec_t) == 4) ? 8 :
+                           (kUnrollFactor == 1 and sizeof(vec_t) == 8) ? 4 : 2;
+    #pragma unroll 1
+    for (int i = 0; i < kHiddenVec / (kUnrollFactor * 32); ++ i) {
+        alignas(vec_t) float2 reduced[kUnrollFactor * kNumElemsPerVec / 2] = {};
+        const auto add_bias = [&](const vec_t* base_ptr) {
+            vec_t values[kUnrollFactor];
+            #pragma unroll
+            for (int j = 0; j < kUnrollFactor; ++ j)
+                values[j] = base_ptr[i * (kUnrollFactor * 32) + j * 32 + lane_idx];
+            const auto bf162_view = reinterpret_cast<const nv_bfloat162*>(values);
+            #pragma unroll
+            for (int l = 0; l < kUnrollFactor * kNumElemsPerVec / 2; ++ l)
+                ptx::accumulate(reduced[l], bf162_view[l]);
+        };
+        if (bias_0 != nullptr)
+            add_bias(bias_0);
+        if (bias_1 != nullptr)
+            add_bias(bias_1);
+
+        accumulate_slot_batches<0, kBatch, kUnrollFactor, kNumValidTopk, vec_t>(
+            lane_idx, i, topk_slot_idx, num_valid_slots, reduced, get_src_buffer_ptr_func);
+
+        #pragma unroll
+        for (int j = 0; j < kUnrollFactor; ++ j) {
+            const int dst_idx = i * (kUnrollFactor * 32) + j * 32 + lane_idx;
+            store_combine_direct_vec<kOutputFP32, kUnrollFactor, kNumElemsPerVec>(
+                dst_buffer_ptr, dst_idx, reduced + j * (kNumElemsPerVec / 2));
+        }
+    }
+}
+
 }  // namespace deep_ep::ep
