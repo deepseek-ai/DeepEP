@@ -1,6 +1,6 @@
 import torch
 
-from fused_expert_ops import pack_expert_input_grads, pack_expert_outputs, prepare_expert_grads
+from fused_expert_ops import pack_expert_input_grads, pack_expert_outputs, prepare_expert_grads, swiglu_expert_grads
 
 
 def check_grads(dy, y, weights, row_map=None):
@@ -89,10 +89,22 @@ def empty_cases():
     assert prepare_expert_grads(y, y, weights)[0].shape == (0, 35)
 
 
+def swiglu_case():
+    gate, up, d_hidden = (torch.randn((19, 257), device='cuda', dtype=torch.bfloat16) for _ in range(3))
+    gate_fp32, up_fp32, d_hidden_fp32 = gate.float(), up.float(), d_hidden.float()
+    sigmoid = gate_fp32.sigmoid()
+    expected_gate = (d_hidden_fp32 * up_fp32 * sigmoid * (1 + gate_fp32 * (1 - sigmoid))).bfloat16()
+    expected_up = (d_hidden_fp32 * torch.nn.functional.silu(gate_fp32).bfloat16().float()).bfloat16()
+    d_gate, d_up = swiglu_expert_grads(d_hidden, gate, up)
+    assert torch.equal(d_gate.view(torch.int16), expected_gate.view(torch.int16))
+    assert torch.equal(d_up.view(torch.int16), expected_up.view(torch.int16))
+
+
 if __name__ == '__main__':
     torch.manual_seed(769)
     compact_case(37, torch.int32)
     compact_case(3072, torch.int64)
     expanded_case()
     empty_cases()
+    swiglu_case()
     print('fused expert epilogue checks passed')

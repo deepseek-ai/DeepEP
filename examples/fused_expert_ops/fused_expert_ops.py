@@ -145,6 +145,26 @@ def pack_expert_outputs(expert_y, weights, *, token_to_expert=None):
     return _pack(expert_y, weights, token_to_expert, weighted=True)
 
 
+def swiglu_expert_grads(d_hidden, gate, up):
+    """Return the BF16 gate and up gradients for a BF16 SwiGLU forward.
+
+    The forward rounds SiLU(gate) to BF16 before multiplying by up.
+    In first-order backward, the FP32 intermediates stay scoped to this call.
+    """
+    shape = _matrix_shape(gate, 'gate')
+    _check_tensor(up, 'up', gate.device, (torch.bfloat16,), shape)
+    _check_tensor(d_hidden, 'd_hidden', gate.device, (torch.bfloat16,), shape)
+
+    d_hidden_fp32 = d_hidden.float()
+    gate_fp32 = gate.float()
+    up_fp32 = up.float()
+    sigmoid = gate_fp32.sigmoid()
+    d_gate = (d_hidden_fp32 * up_fp32 * sigmoid * (1 + gate_fp32 * (1 - sigmoid))).to(gate.dtype)
+    silu = torch.nn.functional.silu(gate_fp32).to(gate.dtype)
+    d_up = (d_hidden_fp32 * silu.float()).to(up.dtype)
+    return d_gate, d_up
+
+
 def pack_expert_input_grads(gate_dx, up_dx, *, token_to_expert=None):
     """Add gate and up input gradients and produce a BF16 combine input.
 

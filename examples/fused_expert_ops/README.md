@@ -19,6 +19,7 @@ from fused_expert_ops import (
     pack_expert_input_grads,
     pack_expert_outputs,
     prepare_expert_grads,
+    swiglu_expert_grads,
 )
 
 num_tokens, topk = recv_topk_idx.shape
@@ -45,12 +46,19 @@ d_expert_y, d_route = prepare_expert_grads(dy_recv, expert_y, expert_weights, ex
 d_route_slots = torch.zeros_like(recv_topk_weights)
 d_route_slots.flatten().index_copy_(0, route_slots, d_route)
 
-# Run expert backward GEMMs with d_expert_y. gate_dx and up_dx are their BF16 input gradients.
+# The grouped GEMMs take expert-ordered rows and the existing expert offsets.
+d_hidden = grouped_mm(d_expert_y, w_down, expert_ends)
+d_gate, d_up = swiglu_expert_grads(d_hidden, gate, up)
+del d_hidden
+gate_dx = grouped_mm(d_gate, w_gate, expert_ends)
+up_dx = grouped_mm(d_up, w_up, expert_ends)
 packed_dx = pack_expert_input_grads(gate_dx, up_dx, token_to_expert=token_to_expert)
 dx, d_weights, _ = buffer.combine(packed_dx, handle, topk_weights=d_route_slots)
 ```
 
 Each compact pack reads the required expert rows, reduces local contributions in FP32, and writes the BF16 result once. `prepare_expert_grads` reads the upstream gradient once for both weighting and the route-weight gradient dot product. The FP32 dot reduction can differ from PyTorch's reduction order in its last bits.
+
+`swiglu_expert_grads` expects BF16 gate, up, and hidden gradients in expert order. In a first-order backward pass its FP32 temporaries are released when it returns the two BF16 gradients, before the input-gradient GEMMs and pack. The gate and up gradients remain available for the weight-gradient GEMMs.
 
 ## Expanded receive
 
