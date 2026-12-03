@@ -299,6 +299,8 @@ Each view holds an exclusive lease on its communication slot. After enqueueing a
 
 For a two-chunk pipeline, construct `EPBuffer(..., num_buffers=2)` in a single NVLink domain and pass `buffer_idx=0` or `buffer_idx=1` to dispatch and combine. This reserves two adjacent slots in one symmetric allocation. An explicit `num_bytes` sizes each slot and `buffer.num_bytes` reports their combined size. All ranks must use the same slot for each collective. Dispatch on slot 1 can overlap expert computation reading slot 0. Release the slot 0 view after enqueueing its consumers, then combine on slot 0 while the slot 1 view is still live. If the expert computation has already been queued on the caller's stream, use a `previous_event` captured when the next chunk's inputs were ready, together with `allocate_on_comm_stream=True` and `async_with_compute_stream=True`.
 
+Release all views and wait for deferred epilogues before calling `resize()`. The new `num_bytes` sizes each slot, and the resize preserves each slot's prefix at its new offset. Recreate any views of the old load-balancing allocation after resizing.
+
 ### Deferred epilogues
 
 Dispatch and combine accept `defer_epilogue=True` together with `async_with_compute_stream=True`. In this mode, the call returns an `EventOverlap` directly. Calling `.wait()` runs the deferred epilogue on the current stream and returns `(recv_x, recv_topk_idx, recv_topk_weights, handle)` for dispatch, or `(combined_x, combined_topk_weights)` for combine.

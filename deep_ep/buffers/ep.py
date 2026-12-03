@@ -499,12 +499,16 @@ class EPBuffer(BufferBase):
         """
         Resize the EP and LB regions by reallocating their backing memory.
         The new buffer size must be aligned to ``deep_ep.get_num_allocation_alignment()`` bytes.
-        Collective, and all deferred epilogues must be completed before calling this function.
+        Collective. Release all receive views and wait for all deferred epilogues before resizing.
+        Previously obtained LB tensors must be replaced with views of the new allocation.
 
         Arguments:
-            num_bytes: the new dispatch/combine buffer size in bytes, excluding workspace.
+            num_bytes: the new size in bytes of each communication slot, excluding workspace and LB storage.
             lb_allocation_plan_or_num_bytes: the new LB allocation plan or byte count for the LB region.
         """
+        self._check_recv_views_released()
+        if any(epilogue is not None for epilogue in self._pending_epilogues):
+            raise RuntimeError('Wait for all deferred epilogues before resizing this buffer')
         lb_allocation_plan = lb_allocation_plan_or_num_bytes if isinstance(lb_allocation_plan_or_num_bytes, BufferAllocator) else None
         num_lb_bytes = lb_allocation_plan_or_num_bytes if lb_allocation_plan is None else lb_allocation_plan.num_bytes
         if lb_allocation_plan is not None:
@@ -516,7 +520,9 @@ class EPBuffer(BufferBase):
         torch.cuda.synchronize()
 
         self.runtime.resize(num_bytes, num_lb_bytes)
-        self.num_bytes = num_bytes
+        num_buffers = len(self._slot_completion_events)
+        self._slot_completion_events = [()] * num_buffers
+        self.num_bytes = num_bytes * num_buffers
         self.num_lb_bytes = num_lb_bytes
         if lb_allocation_plan is not None:
             lb_allocation_plan.materialize(self.runtime.lb_storage)
@@ -1016,6 +1022,7 @@ class EPBuffer(BufferBase):
             redundancy_mapping: domain-local int32 `[num_nvlink_ranks, Q]` for `lb_prefetch_weights` and
                 `lb_reduce_grads`, with -1 for unused slots.
         """
+        self._check_recv_views_released()
         return self.runtime.lb_get_redundancy_mapping(topk_idx, num_experts, num_redundant_experts_per_rank, token_alignment, num_sms)
 
     def lb_prefetch_weights(self,

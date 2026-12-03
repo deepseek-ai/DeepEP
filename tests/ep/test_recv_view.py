@@ -288,6 +288,75 @@ def test_deferred_slots(group: dist.ProcessGroup):
     buffer.destroy()
 
 
+def test_resize_slots(group: dist.ProcessGroup):
+    rank, world = group.rank(), group.size()
+    capacity, hidden, topk = 128, 256, 2
+    alignment = deep_ep.get_num_allocation_alignment()
+    initial_size = deep_ep.EPBuffer.get_buffer_size_hint(group, capacity, hidden, topk)
+    buffer = deep_ep.EPBuffer(group, num_bytes=initial_size, num_max_tokens_per_rank=capacity, num_buffers=2,
+                              lb_allocation_plan_or_num_bytes=alignment, deterministic=True, explicitly_destroy=True)
+
+    old_size = initial_size
+    for new_size in (initial_size + alignment, initial_size):
+        storage = buffer.runtime.lb_storage
+        slots = storage.as_strided((2, old_size), (old_size, 1), storage_offset=0)
+        offsets = torch.arange(old_size, dtype=torch.int32, device='cuda')
+        expected = torch.stack(((offsets % 251).to(torch.uint8), ((offsets + 17) % 251).to(torch.uint8)))
+        slots.copy_(expected)
+        storage.fill_(43)
+        del slots, storage
+
+        buffer.resize(new_size, alignment)
+        assert buffer.num_bytes == 2 * new_size
+        storage = buffer.runtime.lb_storage
+        assert storage.storage_offset() == 2 * new_size
+        slots = storage.as_strided((2, new_size), (new_size, 1), storage_offset=0)
+        prefix = min(old_size, new_size)
+        exact(slots[:, :prefix], expected[:, :prefix])
+        exact(storage, torch.full_like(storage, 43))
+        del slots, storage
+        old_size = new_size
+
+    tokens = 32
+    x = torch.full((tokens, hidden), rank + 1, dtype=torch.bfloat16, device='cuda')
+    indices = torch.tensor((rank, (rank + 1) % world), dtype=deep_ep.topk_idx_t, device='cuda').repeat(tokens, 1)
+    async_args = dict(async_with_compute_stream=True, allocate_on_comm_stream=True)
+    dispatch_args = dict(topk_idx=indices, num_experts=world, num_sms=8, **async_args)
+    new_size = initial_size + alignment
+    pending = buffer.dispatch(x, buffer_idx=0, defer_epilogue=True, **dispatch_args)
+    rejected(lambda: buffer.resize(new_size, alignment), RuntimeError)
+    reader = torch.cuda.Stream()
+    with torch.cuda.stream(reader):
+        owned, _, _, _ = pending.wait()
+
+    view, _, _, handle, event = buffer.dispatch(x, buffer_idx=1, borrow_recv=True, **dispatch_args)
+    event.wait()
+    rejected(lambda: buffer.resize(new_size, alignment), RuntimeError)
+    with torch.cuda.stream(reader):
+        view.wait()
+        torch.cuda._sleep(32_000_000)
+        payload = view.slab.index_select(0, view.row_indices)
+    view.release(reader)
+    buffer.resize(new_size, alignment)
+    exact(payload, owned)
+
+    # Each token has one contribution of 1 and one of 2^-8 from different ranks.
+    # BF16 would round the final sum to 1, even though both inputs are representable.
+    source_rank = handle.recv_src_metadata[:, :1] // capacity
+    expert_output = torch.where(source_rank == rank, 1.0, 2**-8).to(x.dtype).expand(-1, hidden).contiguous()
+    expected = torch.full_like(x, 1.0 + 2**-8, dtype=torch.float32)
+    for deferred in (False, True):
+        result = buffer.combine(expert_output, handle, buffer_idx=1, use_fp32_output=True,
+                                defer_epilogue=deferred, **async_args)
+        if deferred:
+            combined, _ = result.wait()
+        else:
+            combined, _, event = result
+            event.wait()
+        exact(combined, expected)
+    buffer.destroy()
+
+
 # noinspection PyUnusedLocal
 def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     rank, num_ranks, group = init_dist(local_rank, num_local_ranks)
@@ -303,6 +372,8 @@ def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     dist_print('PASS double-buffered receive views', once_in_node=True)
     test_deferred_slots(group)
     dist_print('PASS deferred slot ordering and third-stream allocator lifetime', once_in_node=True)
+    test_resize_slots(group)
+    dist_print('PASS dual-slot resize and FP32 combine', once_in_node=True)
     dist.destroy_process_group()
 
 

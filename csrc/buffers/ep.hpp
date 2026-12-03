@@ -125,19 +125,27 @@ public:
         EP_HOST_ASSERT(not destroyed);
         EP_HOST_ASSERT(num_buffer_bytes > 0 and num_buffer_bytes % kNumAllocationAlignmentBytes == 0);
         EP_HOST_ASSERT(num_lb_buffer_bytes >= 0 and num_lb_buffer_bytes % kNumAllocationAlignmentBytes == 0);
+        EP_HOST_ASSERT(num_buffer_bytes <=
+                       (std::numeric_limits<int64_t>::max() - context->num_workspace_bytes - num_lb_buffer_bytes) / num_buffers);
+        const auto num_ep_bytes = num_buffer_bytes * num_buffers;
+
+        // Preserve each slot's prefix when the slot stride changes, then move the LB region.
+        std::vector<int64_t> old_regions(num_buffers, this->num_buffer_bytes);
+        std::vector<int64_t> new_regions(num_buffers, num_buffer_bytes);
+        old_regions.push_back(this->num_lb_buffer_bytes);
+        new_regions.push_back(num_lb_buffer_bytes);
         context->resize(
-            num_buffer_bytes + num_lb_buffer_bytes, 0, allow_hybrid_mode,
-            {this->num_buffer_bytes, this->num_lb_buffer_bytes},
-            {num_buffer_bytes, num_lb_buffer_bytes});
+            num_ep_bytes + num_lb_buffer_bytes, 0, allow_hybrid_mode,
+            old_regions, new_regions);
 
         this->num_buffer_bytes = num_buffer_bytes;
         this->num_lb_buffer_bytes = num_lb_buffer_bytes;
         auto& workspace = *static_cast<layout::EPSignals*>(context->workspace);
         context->set_barrier_signals(&workspace.barrier_signals);
         lb_storage = torch::from_blob(
-            context->buffer, {num_buffer_bytes + num_lb_buffer_bytes}, [context = context](void*) {},
+            context->buffer, {num_ep_bytes + num_lb_buffer_bytes}, [context = context](void*) {},
             torch::TensorOptions().dtype(torch::kByte).device(torch::kCUDA)
-        ).narrow(0, num_buffer_bytes, num_lb_buffer_bytes);
+        ).narrow(0, num_ep_bytes, num_lb_buffer_bytes);
     }
 
     void destroy() override {
