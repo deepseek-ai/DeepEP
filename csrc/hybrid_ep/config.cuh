@@ -281,6 +281,7 @@ static SmemSizes compute_smem_sizes(const HybridEpConfigInstance& c) {
     {
         SmemLayoutBuilder b;
         b.add((int64_t)c.num_of_stages_permute_block_dispatch_api * c.hidden_dim * token_size, 128);
+        b.add((int64_t)c.num_of_stages_permute_block_dispatch_api * c.num_of_experts_per_rank * 4, 16);
         if (c.forward_dispatch_api)
             b.add((int64_t)c.num_of_stages_permute_block_dispatch_api * c.num_of_experts_per_rank * c.num_of_ranks_per_node * 4, 16);
         if (is_fp8)

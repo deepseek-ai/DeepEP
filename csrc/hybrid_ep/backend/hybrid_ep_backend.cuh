@@ -367,6 +367,9 @@ template<int NUM_OF_STAGES,
 struct dispatch_kernel_permute_block_dynamic_shared_memory_buffer_t<uint8_t, NUM_OF_STAGES, HIDDEN_DIM, NUM_OF_EXPERTS_PER_RANK, NUM_OF_RANKS_PER_NODE, true>{
   // Shared memory token buffer. Should be 128B alignment for optimal perf for TMA.
   alignas(128) uint8_t permute_token_buffer[NUM_OF_STAGES][HIDDEN_DIM];
+  // Shared memory dense_to_expert_map buffer: the map row of each token entry, loaded by the permute G2S warp together with the token.
+  // Should be 16B alignment so can be used with TMA.
+  alignas(16) int32_t permute_dense_to_expert_map_buffer[NUM_OF_STAGES][NUM_OF_EXPERTS_PER_RANK];
   // Shared memory Prob buffer. Only used in FW dispatch. Should be 16B alignment so can be used with TMA. 128B is too strict.
   alignas(16) float permute_prob_buffer[NUM_OF_STAGES][NUM_OF_EXPERTS_PER_RANK * NUM_OF_RANKS_PER_NODE];
   // Shared memory scaling factor buffer. Only when using FP8 token. Should be 16B alignment so can be used with TMA. 128B is too strict.
@@ -382,6 +385,9 @@ template<int NUM_OF_STAGES,
 struct dispatch_kernel_permute_block_dynamic_shared_memory_buffer_t<uint8_t, NUM_OF_STAGES, HIDDEN_DIM, NUM_OF_EXPERTS_PER_RANK, NUM_OF_RANKS_PER_NODE, false>{
   // Shared memory token buffer. Should be 128B alignment for optimal perf for TMA.
   alignas(128) uint8_t permute_token_buffer[NUM_OF_STAGES][HIDDEN_DIM];
+  // Shared memory dense_to_expert_map buffer: the map row of each token entry, loaded by the permute G2S warp together with the token.
+  // Should be 16B alignment so can be used with TMA.
+  alignas(16) int32_t permute_dense_to_expert_map_buffer[NUM_OF_STAGES][NUM_OF_EXPERTS_PER_RANK];
   // Shared memory scaling factor buffer. Only when using FP8 token. Should be 16B alignment so can be used with TMA. 128B is too strict.
   alignas(16) float permute_scaling_factor_buffer[NUM_OF_STAGES][HIDDEN_DIM / 128];
   // Shared memory mbarrier that protect token entry, 1st for producer->consumer, 2nd for consumer->producer. Should be 8B alignment(natural alignment).
@@ -395,6 +401,9 @@ template<int NUM_OF_STAGES,
 struct dispatch_kernel_permute_block_dynamic_shared_memory_buffer_t<uint16_t, NUM_OF_STAGES, HIDDEN_DIM, NUM_OF_EXPERTS_PER_RANK, NUM_OF_RANKS_PER_NODE, true>{
   // Shared memory token buffer. Should be 128B alignment for optimal perf for TMA.
   alignas(128) uint16_t permute_token_buffer[NUM_OF_STAGES][HIDDEN_DIM];
+  // Shared memory dense_to_expert_map buffer: the map row of each token entry, loaded by the permute G2S warp together with the token.
+  // Should be 16B alignment so can be used with TMA.
+  alignas(16) int32_t permute_dense_to_expert_map_buffer[NUM_OF_STAGES][NUM_OF_EXPERTS_PER_RANK];
   // Shared memory Prob buffer. Only used in FW dispatch. Should be 16B alignment so can be used with TMA. 128B is too strict.
   alignas(16) float permute_prob_buffer[NUM_OF_STAGES][NUM_OF_EXPERTS_PER_RANK * NUM_OF_RANKS_PER_NODE];
   // Shared memory mbarrier that protect token entry, 1st for producer->consumer, 2nd for consumer->producer. Should be 8B alignment(natural alignment).
@@ -408,6 +417,9 @@ template<int NUM_OF_STAGES,
 struct dispatch_kernel_permute_block_dynamic_shared_memory_buffer_t<uint16_t, NUM_OF_STAGES, HIDDEN_DIM, NUM_OF_EXPERTS_PER_RANK, NUM_OF_RANKS_PER_NODE, false>{
   // Shared memory token buffer. Should be 128B alignment for optimal perf for TMA.
   alignas(128) uint16_t permute_token_buffer[NUM_OF_STAGES][HIDDEN_DIM];
+  // Shared memory dense_to_expert_map buffer: the map row of each token entry, loaded by the permute G2S warp together with the token.
+  // Should be 16B alignment so can be used with TMA.
+  alignas(16) int32_t permute_dense_to_expert_map_buffer[NUM_OF_STAGES][NUM_OF_EXPERTS_PER_RANK];
   // Shared memory mbarrier that protect token entry, 1st for producer->consumer, 2nd for consumer->producer. Should be 8B alignment(natural alignment).
   alignas(8) uint64_t permute_mbarrier_buffer[NUM_OF_STAGES][2];
 };
@@ -1880,6 +1892,7 @@ inline __device__ void permute_G2S_warp_group_device_function(const int node_ran
                                                               const float* remote_expert_output_prob,
                                                               const float* remote_expert_output_scaling_factor,
                                                               uint32_t* intra_node_expert_output_chunk_flags,
+                                                              const int32_t* dense_to_expert_map,
                                                               SMEM_TYPE* smem_buffer_ptr)
 { 
   // How many chunks per rank. Including full chunks and the remainder chunk.
@@ -1983,6 +1996,20 @@ inline __device__ void permute_G2S_warp_group_device_function(const int node_ran
                                  &smem_buffer_ptr->permute_mbarrier_buffer[stage][0]);
 
         total_tx_size += (uint32_t)(HIDDEN_DIM * sizeof(TOKEN_DATA_TYPE));
+
+        // Load the dense_to_expert_map row of this token together with it, so the permute S2G warps read the row from shared memory
+        // instead of waiting for a global load on every token. TMA needs the row to be a multiple of 16B;
+        // otherwise the permute S2G warps keep loading the row from global memory.
+        if constexpr((NUM_OF_EXPERTS_PER_RANK * sizeof(int32_t)) % 16 == 0){
+          cuda::ptx::cp_async_bulk(cuda::ptx::space_shared,
+                                   cuda::ptx::space_global,
+                                   reinterpret_cast<void*>(&smem_buffer_ptr->permute_dense_to_expert_map_buffer[stage][0]),
+                                   reinterpret_cast<const void*>(dense_to_expert_map + (current_chunk_starting_location_within_expert_output_buffer + j) * static_cast<int64_t>(NUM_OF_EXPERTS_PER_RANK)),
+                                   (uint32_t)(NUM_OF_EXPERTS_PER_RANK * sizeof(int32_t)),
+                                   &smem_buffer_ptr->permute_mbarrier_buffer[stage][0]);
+
+          total_tx_size += (uint32_t)(NUM_OF_EXPERTS_PER_RANK * sizeof(int32_t));
+        }
 
         // Optionally load prob(Only in FW dispatch).
         // The prob vec in per-rank buffer has been padded to NUM_OF_EXPERTS_PER_RANK * NUM_OF_RANKS_PER_NODE to fit TMA requirement, so we still load the token from per-rank buffer in this format.
@@ -2206,7 +2233,14 @@ inline __device__ void permute_S2G_warp_group_device_function(const int local_ra
       const int32_t* dense_to_expert_map_load_base_addr = dense_to_expert_map + current_chunk_starting_location_within_expert_output_buffer * NUM_OF_EXPERTS_PER_RANK;
 
       for(int j = 0; j < num_of_tokens_for_current_chunk; j++){
-        const dense_to_expert_map_load_t* dense_to_expert_map_load_addr = reinterpret_cast<const dense_to_expert_map_load_t*>(dense_to_expert_map_load_base_addr + j * NUM_OF_EXPERTS_PER_RANK);
+        // The dense_to_expert_map row of this token: in the shared memory token entry when the permute G2S warp loaded it with the token(TMA, row is a multiple of 16B),
+        // otherwise in global memory.
+        const dense_to_expert_map_load_t* dense_to_expert_map_load_addr;
+        if constexpr((NUM_OF_EXPERTS_PER_RANK * sizeof(int32_t)) % 16 == 0){
+          dense_to_expert_map_load_addr = reinterpret_cast<const dense_to_expert_map_load_t*>(&smem_buffer_ptr->permute_dense_to_expert_map_buffer[stage][0]);
+        }else{
+          dense_to_expert_map_load_addr = reinterpret_cast<const dense_to_expert_map_load_t*>(dense_to_expert_map_load_base_addr + j * NUM_OF_EXPERTS_PER_RANK);
+        }
         // Wait until token entry within the shared memory has been produced.
         while(!cuda::ptx::mbarrier_try_wait_parity(&smem_buffer_ptr->permute_mbarrier_buffer[stage][0], producer_parity)){}
 
@@ -4637,7 +4671,7 @@ __global__ void dispatch_kernel(const __grid_constant__ dispatch_kernel_param_t<
       <PERMUTE_G2S_GROUP, TOKEN_DATA_TYPE, cur_permute_block_smem_t, NUM_OF_STAGES_PERMUTE_BLOCK, HIDDEN_DIM, NUM_OF_TOKENS_PER_CHUNK, MAX_NUM_OF_TOKENS_PER_RANK,
       NUM_OF_EXPERTS_PER_RANK, NUM_OF_RANKS_PER_NODE, NUM_OF_NODES, NUM_OF_PERMUTE_BLOCKS, NUM_OF_BLOCKS, FORWARD_DISPATCH>
       (param.node_rank, param.num_of_tokens_per_rank, param.expected_permute_flag_value, param.dense_chunk_layout, param.expert_output_token[param.local_rank], 
-      param.expert_output_prob[param.local_rank], param.expert_output_scaling_factor[param.local_rank], param.intra_node_expert_output_chunk_flags[param.local_rank], permute_block_smem_buffer_ptr);
+      param.expert_output_prob[param.local_rank], param.expert_output_scaling_factor[param.local_rank], param.intra_node_expert_output_chunk_flags[param.local_rank], param.dense_to_expert_map, permute_block_smem_buffer_ptr);
     }else if(threadIdx_x_int < PERMUTE_G2S_GROUP::size() + PERMUTE_S2G_GROUP::size()){
       // Permute S2G warp groups.
       permute_S2G_warp_group_device_function
