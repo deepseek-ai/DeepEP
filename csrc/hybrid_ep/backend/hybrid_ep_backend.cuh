@@ -132,6 +132,15 @@ struct tmp_state_t{
   int32_t value;
 };
 
+// The first token group of a chunk that a combine CUDA block processes.
+// Token groups are assigned to the combine blocks by their global id(chunk_id * NUM_OF_TOKEN_GROUPS_PER_CHUNK + group_id) modulo the number of blocks,
+// so every block gets token groups no matter how the number of blocks compares to the number of token groups per chunk.
+// (Assigning by the group id within the chunk leaves the blocks beyond NUM_OF_TOKEN_GROUPS_PER_CHUNK without any token.)
+__host__ __device__ inline int first_token_group_of_combine_block(const int block_id, const int chunk_id, const int num_of_token_groups_per_chunk, const int num_of_blocks){
+  const int offset = (chunk_id * num_of_token_groups_per_chunk) % num_of_blocks;
+  return block_id >= offset ? block_id - offset : block_id - offset + num_of_blocks;
+}
+
 // Generic warp group for warp-specializaion.
 template<int NUM_WARPS,
          int STARTING_WARPS>
@@ -3127,7 +3136,7 @@ inline __device__ void inter_node_G2S_warp_group_device_function(const int node_
       }
 
       // Iterate through all token groups within this chunk which assign to this CUDA block.
-      for(int j = blockIdx.x; j < num_of_token_groups_for_current_chunk; j += NUM_OF_BLOCKS){
+      for(int j = first_token_group_of_combine_block(blockIdx.x, i, NUM_OF_TOKEN_GROUPS_PER_CHUNK, NUM_OF_BLOCKS); j < num_of_token_groups_for_current_chunk; j += NUM_OF_BLOCKS){
         // Iterate through all dst(output) tokens within this token group.
         // Assign each dst token to each G2S warp(pipeline) using a round-robin fasion.
         for(int k = INTER_NODE_G2S_GROUP::warp_rank(); k < NUM_OF_TOKENS_PER_GROUP; k += INTER_NODE_G2S_GROUP::warp_size()){
@@ -3474,7 +3483,7 @@ inline __device__ void inter_node_red_warp_group_device_function(const int node_
       attn_output_prob_base_ptr = attn_output_prob + (i * NUM_OF_TOKENS_PER_CHUNK) * (NUM_OF_EXPERTS_PER_RANK * NUM_OF_RANKS_PER_NODE * NUM_OF_NODES);
     }
     // Iterate through all token groups within this chunk which assign to this CUDA block.
-    for(int j = blockIdx.x; j < num_of_token_groups_for_current_chunk; j += NUM_OF_BLOCKS){
+    for(int j = first_token_group_of_combine_block(blockIdx.x, i, NUM_OF_TOKEN_GROUPS_PER_CHUNK, NUM_OF_BLOCKS); j < num_of_token_groups_for_current_chunk; j += NUM_OF_BLOCKS){
       // Iterate through all dst(output) tokens within this token group.
       // Assign each dst token to each pipeline using a round-robin fasion.
       for(int k = pipeline_rank; k < NUM_OF_TOKENS_PER_GROUP; k += NUM_OF_DATA_PIPELINE_PER_BLOCK){
