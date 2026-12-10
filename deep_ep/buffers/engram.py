@@ -165,9 +165,17 @@ class EngramBuffer(BufferBase):
 
         Arguments:
             indices: `[num_layers, num_tokens, num_entries_per_token]` entry indices to fetch.
-            num_qps: the number of GIN contexts (QPs) to drive, 0 for all of the allocated ones.
+            num_qps: the number of GIN contexts (QPs) to drive. 0 (the default) picks the number
+                this step needs from its token count: the tokens are split into 32-token tiles and
+                the count is the largest power of two whose square does not exceed the tile count,
+                capped by the allocated QPs. Pass a positive value to force a specific count.
             use_tma_aligned_col_major_sf: gather the fetched factors column-major and TMA-aligned.
         """
-        num_qps = self.num_allocated_qps if num_qps == 0 else num_qps
+        if num_qps == 0:
+            num_tiles = max(1, -(-indices.shape[1] // 32))
+            auto_qps = 1
+            while (auto_qps * 2) * (auto_qps * 2) <= num_tiles:
+                auto_qps *= 2
+            num_qps = min(auto_qps, self.num_allocated_qps)
         assert num_qps <= self.num_allocated_qps, 'Allocated QPs are not enough'
         return self.runtime.fetch(indices, num_qps, use_tma_aligned_col_major_sf)

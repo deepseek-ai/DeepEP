@@ -283,8 +283,20 @@ public:
 
         const auto [_, num_rdma_peers] = comm::get_gin_min_stride(nccl_comm);
 
-        const auto num_qps = std::max(static_cast<int>(std::ceil(
+        // Lower bound from the NIC read rate: enough QPs to keep the NIC busy.
+        auto num_qps = std::max(static_cast<int>(std::ceil(
             nic_read_mpps * 1e6f * kReadRTTSeconds / num_max_read_requests_per_qp / num_rdma_peers)), 1);
+
+        // Lower bound from the token volume: a fetch splits the step's tokens into 32-token tiles and
+        // drives them through `num_qps` GIN contexts, so the allocation must cover the largest batch
+        // this buffer will ever fetch. Without this, a deployment whose NIC estimate yields one QP
+        // serializes every Engram fetch on a single QP. Use the largest power of two whose square
+        // does not exceed the tile count.
+        const auto num_tiles = math::ceil_div(num_max_tokens, 32);
+        int num_token_qps = 1;
+        while ((num_token_qps * 2) * (num_token_qps * 2) <= num_tiles) num_token_qps *= 2;
+        num_qps = std::max(num_qps, num_token_qps);
+        num_qps = std::min(num_qps, std::max(layout::EngramWorkspace::kNumMaxPeerContexts / num_rdma_peers, 1));
 
         const auto num_requests = num_layers * num_max_tokens * num_entries_per_token;
         const auto num_required_slots = math::ceil_div(num_requests, num_qps * num_rdma_peers);
