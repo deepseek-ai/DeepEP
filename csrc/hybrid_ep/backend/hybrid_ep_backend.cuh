@@ -132,6 +132,23 @@ struct tmp_state_t{
   int32_t value;
 };
 
+// The first token group of a chunk that a combine CUDA block processes.
+// Token groups are assigned to the combine blocks by their global id(chunk_id * NUM_OF_TOKEN_GROUPS_PER_CHUNK + group_id) modulo the number of blocks,
+// so every block gets token groups no matter how the number of blocks compares to the number of token groups per chunk.
+// (Assigning by the group id within the chunk leaves the blocks beyond NUM_OF_TOKEN_GROUPS_PER_CHUNK without any token.)
+__host__ __device__ inline int first_token_group_of_combine_block(const int block_id, const int chunk_id, const int num_of_token_groups_per_chunk, const int num_of_blocks){
+  const int offset = (chunk_id * num_of_token_groups_per_chunk) % num_of_blocks;
+  return block_id >= offset ? block_id - offset : block_id - offset + num_of_blocks;
+}
+
+// Whether a load unit of a dense_to_expert_map row holds no expert, i.e. every int32 in it is -1.
+// A token usually comes from only a few of a rank's local experts, so most units of its row are empty and can be skipped with one test.
+__device__ __forceinline__ bool is_empty_map_unit(const uint4& v){ return (v.x & v.y & v.z & v.w) == 0xFFFFFFFFu; }
+__device__ __forceinline__ bool is_empty_map_unit(const uint2& v){ return (v.x & v.y) == 0xFFFFFFFFu; }
+__device__ __forceinline__ bool is_empty_map_unit(const uint32_t& v){ return v == 0xFFFFFFFFu; }
+__device__ __forceinline__ bool is_empty_map_unit(const uint16_t&){ return false; }
+__device__ __forceinline__ bool is_empty_map_unit(const uint8_t&){ return false; }
+
 // Generic warp group for warp-specializaion.
 template<int NUM_WARPS,
          int STARTING_WARPS>
@@ -3127,7 +3144,7 @@ inline __device__ void inter_node_G2S_warp_group_device_function(const int node_
       }
 
       // Iterate through all token groups within this chunk which assign to this CUDA block.
-      for(int j = blockIdx.x; j < num_of_token_groups_for_current_chunk; j += NUM_OF_BLOCKS){
+      for(int j = first_token_group_of_combine_block(blockIdx.x, i, NUM_OF_TOKEN_GROUPS_PER_CHUNK, NUM_OF_BLOCKS); j < num_of_token_groups_for_current_chunk; j += NUM_OF_BLOCKS){
         // Iterate through all dst(output) tokens within this token group.
         // Assign each dst token to each G2S warp(pipeline) using a round-robin fasion.
         for(int k = INTER_NODE_G2S_GROUP::warp_rank(); k < NUM_OF_TOKENS_PER_GROUP; k += INTER_NODE_G2S_GROUP::warp_size()){
@@ -3474,7 +3491,7 @@ inline __device__ void inter_node_red_warp_group_device_function(const int node_
       attn_output_prob_base_ptr = attn_output_prob + (i * NUM_OF_TOKENS_PER_CHUNK) * (NUM_OF_EXPERTS_PER_RANK * NUM_OF_RANKS_PER_NODE * NUM_OF_NODES);
     }
     // Iterate through all token groups within this chunk which assign to this CUDA block.
-    for(int j = blockIdx.x; j < num_of_token_groups_for_current_chunk; j += NUM_OF_BLOCKS){
+    for(int j = first_token_group_of_combine_block(blockIdx.x, i, NUM_OF_TOKEN_GROUPS_PER_CHUNK, NUM_OF_BLOCKS); j < num_of_token_groups_for_current_chunk; j += NUM_OF_BLOCKS){
       // Iterate through all dst(output) tokens within this token group.
       // Assign each dst token to each pipeline using a round-robin fasion.
       for(int k = pipeline_rank; k < NUM_OF_TOKENS_PER_GROUP; k += NUM_OF_DATA_PIPELINE_PER_BLOCK){
@@ -3826,23 +3843,44 @@ inline __device__ void unpermute_G2S_warp_group_device_function(const int node_r
 
       const int32_t* dense_to_expert_map_load_base_addr = dense_to_expert_map + current_chunk_starting_location_within_expert_input_buffer * NUM_OF_EXPERTS_PER_RANK;
 
+      // The dense_to_expert_map row of this warp's first dst token of the chunk. The rows of the later dst tokens are loaded one token ahead,
+      // so their global loads overlap the TMA and mbarrier work of the current dst token instead of stalling the warp at the start of each token.
+      dense_to_expert_map_load_t next_dense_to_expert_map[NUM_OF_DENSE_TO_EXPERT_MAP_LOAD_ITER_PER_OUTPUT_TOKEN];
+      if(UNPERMUTE_G2S_GROUP::warp_rank() < num_of_tokens_for_current_chunk){
+        const dense_to_expert_map_load_t* first_map_load_addr = reinterpret_cast<const dense_to_expert_map_load_t*>(dense_to_expert_map_load_base_addr + UNPERMUTE_G2S_GROUP::warp_rank() * NUM_OF_EXPERTS_PER_RANK);
+        #pragma unroll
+        for(int k = 0; k < NUM_OF_DENSE_TO_EXPERT_MAP_LOAD_ITER_PER_OUTPUT_TOKEN; k++){
+          next_dense_to_expert_map[k] = first_map_load_addr[k];
+        }
+      }
       // Iterate through all dst(output) tokens within this chunk in the per-rank buffer by collecting all src tokens from local expert input buffer for each of them.
       // Assign each dst token to each G2S warp(pipeline) using a round-robin fasion.
       for(int j = UNPERMUTE_G2S_GROUP::warp_rank(); j < num_of_tokens_for_current_chunk; j += UNPERMUTE_G2S_GROUP::warp_size()){
-        const dense_to_expert_map_load_t* dense_to_expert_map_load_addr = reinterpret_cast<const dense_to_expert_map_load_t*>(dense_to_expert_map_load_base_addr + j * NUM_OF_EXPERTS_PER_RANK);
         // Load dense_to_expert map for this dst token(i.e. a row in dense_to_expert map).
         dense_to_expert_map_load_t dense_to_expert_map_data[NUM_OF_DENSE_TO_EXPERT_MAP_LOAD_ITER_PER_OUTPUT_TOKEN];
         // First load dense_to_expert map and decide the last src token within this row.
         int last_src_token_id = -1;
         #pragma unroll
         for(int k = 0; k < NUM_OF_DENSE_TO_EXPERT_MAP_LOAD_ITER_PER_OUTPUT_TOKEN; k++){
-          dense_to_expert_map_data[k] = dense_to_expert_map_load_addr[k];
+          dense_to_expert_map_data[k] = next_dense_to_expert_map[k];
+          // No local expert of this unit holds a src token.
+          if(is_empty_map_unit(dense_to_expert_map_data[k])){
+            continue;
+          }
           #pragma unroll
           for(int n = 0; n < NUM_OF_INPUT_TOKENS_PER_LOAD_ITER; n++){
             int32_t dense_to_expert_map_value = *(reinterpret_cast<int32_t*>(&dense_to_expert_map_data[k]) + n);
             if(dense_to_expert_map_value != -1){
               last_src_token_id = k * NUM_OF_INPUT_TOKENS_PER_LOAD_ITER + n;
             }
+          }
+        }
+        // Issue the loads of the dense_to_expert_map row of this warp's next dst token now.
+        if(j + UNPERMUTE_G2S_GROUP::warp_size() < num_of_tokens_for_current_chunk){
+          const dense_to_expert_map_load_t* next_map_load_addr = reinterpret_cast<const dense_to_expert_map_load_t*>(dense_to_expert_map_load_base_addr + (j + UNPERMUTE_G2S_GROUP::warp_size()) * NUM_OF_EXPERTS_PER_RANK);
+          #pragma unroll
+          for(int k = 0; k < NUM_OF_DENSE_TO_EXPERT_MAP_LOAD_ITER_PER_OUTPUT_TOKEN; k++){
+            next_dense_to_expert_map[k] = next_map_load_addr[k];
           }
         }
 #ifdef HYBRID_EP_BUILD_TOKEN_DROP_ENABLE
@@ -3890,6 +3928,9 @@ inline __device__ void unpermute_G2S_warp_group_device_function(const int node_r
         // Then issue all G2S TMA/LDGSTS for this row(dst token).
         #pragma unroll
         for(int k = 0; k < NUM_OF_DENSE_TO_EXPERT_MAP_LOAD_ITER_PER_OUTPUT_TOKEN; k++){
+          if(is_empty_map_unit(dense_to_expert_map_data[k])){
+            continue;
+          }
           #pragma unroll
           for(int n = 0; n < NUM_OF_INPUT_TOKENS_PER_LOAD_ITER; n++){
             int32_t dense_to_expert_map_value = *(reinterpret_cast<int32_t*>(&dense_to_expert_map_data[k]) + n);
