@@ -388,8 +388,8 @@ public:
             cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
 
         int sms_preprocessing = num_sms_preprocessing_api.value_or(108);
-        int sms_dispatch = num_sms_dispatch_api.value_or((num_of_nodes == 1) ? 24 : 8);
-        int sms_combine = num_sms_combine_api.value_or((num_of_nodes == 1) ? 24 : 8);
+        int sms_dispatch = num_sms_dispatch_api.value_or((num_of_nodes == 1) ? 32 : 8);
+        int sms_combine = num_sms_combine_api.value_or((num_of_nodes == 1) ? 32 : 8);
         num_blocks_permute_ = num_blocks_permute.value_or(-1);
         num_blocks_unpermute_ = num_blocks_unpermute.value_or(-1);
 
@@ -445,9 +445,9 @@ public:
         config.num_of_tokens_per_chunk_preprocessing_api  = get_env_int("NUM_OF_TOKENS_PER_CHUNK_PREPROCESSING_API", default_chunk_size);
         config.forward_dispatch_api = true;
         config.device_side_sync_dispatch_api = true;
-        config.num_of_stages_dispatch_api = get_env_int("NUM_OF_STAGES_DISPATCH_API", 10);
+        config.num_of_stages_dispatch_api = get_env_int("NUM_OF_STAGES_DISPATCH_API", 16);
         config.num_of_stages_permute_block_dispatch_api = get_env_int("NUM_OF_STAGES_PERMUTE_BLOCK_DISPATCH_API", 10);
-        config.num_of_in_flight_s2g_dispatch_api = get_env_int("NUM_OF_IN_FLIGHT_S2G_DISPATCH_API", 8);
+        config.num_of_in_flight_s2g_dispatch_api = get_env_int("NUM_OF_IN_FLIGHT_S2G_DISPATCH_API", 4);
         config.num_of_in_flight_s2g_permute_block_dispatch_api = get_env_int("NUM_OF_IN_FLIGHT_S2G_PERMUTE_BLOCK_DISPATCH_API", 8);
         config.num_of_additional_in_flight_s2g_dispatch_api = get_env_int("NUM_OF_ADDITIONAL_IN_FLIGHT_S2G_DISPATCH_API", 6);
         config.num_of_tokens_per_chunk_dispatch_api = get_env_int("NUM_OF_TOKENS_PER_CHUNK_DISPATCH_API", default_chunk_size);
@@ -455,9 +455,9 @@ public:
         config.backward_combine_api = true;
         config.device_side_sync_combine_api = true;
         config.num_of_stages_g2s_combine_api = get_env_int("NUM_OF_STAGES_G2S_COMBINE_API",
-            buffer_config.num_of_nodes > 1 ? 5 : 10);
+            buffer_config.num_of_nodes > 1 ? 5 : 24);
         config.num_of_stages_s2g_combine_api = get_env_int("NUM_OF_STAGES_S2G_COMBINE_API", 2);
-        config.num_of_stages_g2s_unpermute_block = get_env_int("NUM_OF_STAGES_G2S_UNPERMUTE_BLOCK", 2);
+        config.num_of_stages_g2s_unpermute_block = get_env_int("NUM_OF_STAGES_G2S_UNPERMUTE_BLOCK", 8);
         config.num_of_stages_s2g_unpermute_block = get_env_int("NUM_OF_STAGES_S2G_UNPERMUTE_BLOCK", 2);
         config.num_of_tokens_per_chunk_combine_api = get_env_int("NUM_OF_TOKENS_PER_CHUNK_COMBINE_API", default_chunk_size);
         config.num_of_tokens_per_group_combine_api = get_env_int("NUM_OF_TOKENS_PER_GROUP_COMBINE_API", 4);
@@ -470,8 +470,8 @@ public:
         // If we use the fused permute-dispatch kernel, the number of blocks
         // for the permute part is the same as the number of blocks for the dispatch part.
         if (fuse_permute_dispatch) {
-            config.num_of_blocks_permute = min(108, sm_count - config.num_of_blocks_dispatch_api);
-            config.num_of_blocks_unpermute = min(108, sm_count - config.num_of_blocks_combine_api);
+            config.num_of_blocks_permute = sm_count - config.num_of_blocks_dispatch_api;
+            config.num_of_blocks_unpermute = sm_count - config.num_of_blocks_combine_api;
         }else{
             config.num_of_blocks_permute = sm_count * 16;
             config.num_of_blocks_unpermute = sm_count * 16;
