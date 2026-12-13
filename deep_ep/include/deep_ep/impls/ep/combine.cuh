@@ -80,8 +80,25 @@ combine_impl(nv_bfloat16* x,
                       kNumSMs, kNumThreads, kNumQPs, kNumTimeoutCycles, comm::kCombineTag0, false, false, true>(
         gin, workspace_layout.get_barrier_signals(), 0, rank_idx, sm_idx, thread_idx);
 
-    // Do TMA writes into the remote buffers
-    int num_tokens_per_warp = math::ceil_div(num_reduced_tokens, kNumSMs * kNumWarps);
+    // Write into the remote buffers
+    const int num_tokens_per_warp = math::ceil_div(num_reduced_tokens, kNumSMs * kNumWarps);
+    // For short expanded sends on Hopper, a warp can copy directly to the peer
+    // instead of staging each matching expert through one shared buffer.
+    // Limit unrolling to 8 KiB per row and keep TMA for sustained traffic.
+#if __CUDA_ARCH__ == 900
+    constexpr bool kShortRows = kIsScaleupNVLink and kUseExpandedLayout and
+                                kNumTopk <= 8 and kNumHiddenBytes <= 8192;
+#else
+    constexpr bool kShortRows = false;
+#endif
+    const bool direct = kShortRows and num_tokens_per_warp <= 4;
+    const auto copy_token = [&](const void* src, void* dst) {
+        using vec_t = typename CombineVecTraits<kNumHiddenBytes>::vec_t;
+        #pragma unroll
+        for (int j = lane_idx; j < kNumHiddenBytes / sizeof(vec_t); j += 32)
+            static_cast<vec_t*>(dst)[j] = __ldg(static_cast<const vec_t*>(src) + j);
+    };
+
     const int token_start_idx = num_tokens_per_warp * global_warp_idx;
     const int token_end_idx = min(token_start_idx + num_tokens_per_warp, num_reduced_tokens);
     for (int i = token_start_idx; i < token_end_idx; ++ i) {
@@ -131,9 +148,10 @@ combine_impl(nv_bfloat16* x,
                 token_idx_in_tensor = ptx::exchange(stored_topk_slot_idx, ptx::get_master_lane_idx(reduce_valid_mask));
 
             // No reduce
-            if (ptx::elect_one_sync()) {
-                const auto load_ptr =
-                    math::advance_ptr(x, static_cast<int64_t>(token_idx_in_tensor) * kNumHiddenBytes);
+            const auto load_ptr = math::advance_ptr(x, static_cast<int64_t>(token_idx_in_tensor) * kNumHiddenBytes);
+            if (direct) {
+                copy_token(load_ptr, master_token_buffer.get_base_ptr());
+            } else if (ptx::elect_one_sync()) {
                 ptx::tma_store_wait();
                 ptx::tma_load_1d(tma_buffer.get_base_ptr(), load_ptr, mbarrier_ptr, kNumHiddenBytes);
                 ptx::mbarrier_arrive_and_set_tx(mbarrier_ptr, kNumHiddenBytes);
@@ -154,7 +172,10 @@ combine_impl(nv_bfloat16* x,
             );
 
             // Reduce into shared memory
-            constexpr int kUnrollFactor = get_max_unroll_factor<kHiddenVec, 4>();
+            // With many resident warps, four vectors of live FP32 accumulators
+            // can spill. Keep two independent vectors for load parallelism.
+            constexpr int kMaxUnroll = get_max_unroll_factor<kHiddenVec, 4>();
+            constexpr int kUnrollFactor = kShortRows and kNumWarps >= 28 and kMaxUnroll == 4 ? 2 : kMaxUnroll;
             combine_reduce<kHiddenVec, kUnrollFactor, math::constexpr_ceil_div(kNumTopk, kNumRanks), false>(
                 lane_idx, topk_slot_idx, static_cast<combine_vec_t*>(tma_buffer.get_base_ptr()),
                 /* Get source base */ [=](const int& slot_idx) {
@@ -183,7 +204,9 @@ combine_impl(nv_bfloat16* x,
                 if (slot_idx >= 0) {
                     const auto src_token_ptr = math::advance_ptr<int4>(x, slot_idx * static_cast<int64_t>(kNumHiddenBytes));
                     const auto token_buffer = recv_buffer.get_rank_buffer(k).get_token_buffer(src_token_idx);
-                    if (ptx::elect_one_sync()) {
+                    if (direct) {
+                        copy_token(src_token_ptr, gin.get_sym_ptr<team_t>(token_buffer.get_base_ptr(), src_rank_idx));
+                    } else if (ptx::elect_one_sync()) {
                         // Load
                         ptx::tma_store_wait();
                         ptx::tma_load_1d(tma_buffer.get_base_ptr(), src_token_ptr, mbarrier_ptr, kNumHiddenBytes);
