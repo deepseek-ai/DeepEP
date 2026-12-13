@@ -606,7 +606,7 @@ class EPBuffer(BufferBase):
                  handle: Optional[EPHandle] = None,
                  do_handle_copy: bool = False,
                  do_cpu_sync: Optional[bool] = None,
-                 do_expand: bool = False,
+                 do_expand: Optional[bool] = None,
                  do_zero_padding: bool = False,
                  use_tma_aligned_col_major_sf: bool = False,
                  defer_epilogue: bool = False) \
@@ -649,6 +649,8 @@ class EPBuffer(BufferBase):
             do_cpu_sync: whether to synchronize with CPU to get exact received token counts.
                 `None` defaults to `True` unless `handle` is provided.
             do_expand: whether to use the expanding layout (one slot per expert per token).
+                Defaults to False for a fresh dispatch. Cached dispatch inherits the handle's
+                layout and rejects an explicit mismatch. Use a fresh dispatch to change layouts.
             do_zero_padding: whether to zero out the alignment padding slots in the expanded output.
                 Only valid when `do_expand` is True. Ensures alignment gaps between experts are zeroed.
             use_tma_aligned_col_major_sf: whether to use TMA-aligned column-major layout for scale factors.
@@ -658,7 +660,8 @@ class EPBuffer(BufferBase):
         Returns:
             recv_x: received tokens, the same type and tuple as the input `x`.
                 Only returned when `defer_epilogue=False`.
-            recv_topk_idx: received expert indices. Only returned when `defer_epilogue=False`.
+            recv_topk_idx: received expert indices, or `None` in the expanding layout.
+                Only returned when `defer_epilogue=False`.
             recv_topk_weights: received expert weights (`None` if `topk_weights` was not provided).
                 Only returned when `defer_epilogue=False`.
             handle: the returned communication handle. Only returned when `defer_epilogue=False`.
@@ -669,6 +672,15 @@ class EPBuffer(BufferBase):
         """
         assert not do_handle_copy, '`do_handle_copy` must be False; handle copying is no longer supported'
         check_torch_deterministic()
+
+        # The cached copy epilogue and combine must interpret the same source metadata.
+        # Only an expanded dispatch populates the per-expert destination slots.
+        if handle is not None:
+            if do_expand is not None and do_expand != handle.do_expand:
+                raise ValueError('do_expand must match the cached EPHandle layout')
+            do_expand = handle.do_expand
+        else:
+            do_expand = value_or(do_expand, False)
 
         # Automatic decide SM and QP count
         num_topk = (handle.topk_idx if topk_idx is None else topk_idx).shape[1]
