@@ -261,13 +261,19 @@ def combine_backward(grad_combined_x: Union[torch.Tensor, Tuple[torch.Tensor, to
         handle=handle,
         num_sms=_num_comm_sms,
         async_with_compute_stream=True,
-        do_expand=True,
         do_zero_padding=True,
         use_tma_aligned_col_major_sf=True,
     )
 
     return grad_x, event
 ```
+
+Cached dispatch inherits the layout of its `EPHandle`. A compact handle returns one
+row per received token and a matrix of expert indices. An expanded handle returns
+one row per local expert assignment (plus alignment padding), no index matrix, and
+one-dimensional weights when provided. Use a fresh dispatch with `topk_idx` to
+change layouts. Passing a conflicting `do_expand` with a cached handle raises
+`ValueError` before communication starts.
 
 For communication-computation overlap, launch communication first and wait at the point where the expert computation needs its results:
 
