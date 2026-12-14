@@ -1,5 +1,6 @@
 #pragma once
 
+#include <c10/cuda/CUDAGuard.h>
 #include <c10/util/accumulate.h>
 #include <cuda_runtime.h>
 #include <memory>
@@ -142,6 +143,19 @@ public:
 
         // Cannot use anymore
         destroyed = true;
+    }
+
+    // Contiguous views can start at an odd BF16 offset. Both TMA and vector
+    // accesses require aligned rows. Copy only those views, after waiting for
+    // the producer, on the same stream as the kernel consuming the temporary.
+    static void* aligned_input(const torch::Tensor& x, const at::cuda::CUDAStream& stream,
+                               torch::Tensor& temporary) {
+        auto ptr = x.data_ptr();
+        if (reinterpret_cast<uintptr_t>(ptr) % sizeof(int4) == 0)
+            return ptr;
+        const c10::cuda::CUDAStreamGuard guard(stream);
+        temporary = x.clone();
+        return temporary.data_ptr();
     }
 
     static torch::cuda::CUDAStream stream_control_prologue(const std::optional<EventHandle>& previous_event) {
@@ -582,7 +596,8 @@ public:
         std::atomic_thread_fence(std::memory_order_seq_cst);
 
         // Do dispatch into the buffers (with SM limitation)
-        launch_dispatch(x.data_ptr(), sf_ptr,
+        torch::Tensor aligned_x;
+        launch_dispatch(aligned_input(x, comm_stream, aligned_x), sf_ptr,
                         topk_idx.data_ptr<topk_idx_t>(), topk_weights_ptr,
                         cumulative_local_expert_recv_stats_ptr,
                         psum_num_recv_tokens_per_scaleup_rank.data_ptr<int>(),
@@ -920,8 +935,9 @@ public:
 
         // Push data into remote buffers
         // NOTES: we don't use `num_hidden_bytes` due to enable later quantization possibility
+        torch::Tensor aligned_x;
         const auto reduce_buffer = launch_combine(
-            x.data_ptr(),
+            aligned_input(x, comm_stream, aligned_x),
             topk_weights.has_value() ? topk_weights->data_ptr() : nullptr,
             src_metadata.data_ptr<int>(),
             psum_num_recv_tokens_per_scaleup_rank.data_ptr<int>(),
