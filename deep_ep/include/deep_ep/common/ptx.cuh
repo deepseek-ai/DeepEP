@@ -48,23 +48,23 @@ __forceinline__ __device__ int elect_one_sync() {
 /// TMA and `cp.async`
 __forceinline__ __device__ void mbarrier_init_with_fence(mbarrier* ptr, const int& arrive_count = 1) {
     asm volatile("mbarrier.init.shared::cta.b64 [%1], %0;" ::
-                 "r"(arrive_count), "r"(static_cast<uint32_t>(__cvta_generic_to_shared(ptr))));
-    asm volatile("fence.mbarrier_init.release.cluster;" ::);
+                 "r"(arrive_count), "r"(static_cast<uint32_t>(__cvta_generic_to_shared(ptr))) : "memory");
+    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
 }
 
 __forceinline__ __device__ void mbarrier_invalidate(mbarrier* ptr) {
     asm volatile("mbarrier.inval.shared::cta.b64 [%0];" ::
-                 "r"(static_cast<uint32_t>(__cvta_generic_to_shared(ptr))));
+                 "r"(static_cast<uint32_t>(__cvta_generic_to_shared(ptr))) : "memory");
 }
 
 __forceinline__ __device__ void mbarrier_arrive(mbarrier* ptr) {
     asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0]; \n\t" ::
-                 "r"(static_cast<uint32_t>(__cvta_generic_to_shared(ptr))));
+                 "r"(static_cast<uint32_t>(__cvta_generic_to_shared(ptr))) : "memory");
 }
 
 __forceinline__ __device__ void mbarrier_arrive_and_set_tx(mbarrier* ptr, const int& num_bytes) {
     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%1], %0; \n\t" ::
-                 "r"(num_bytes), "r"(static_cast<uint32_t>(__cvta_generic_to_shared(ptr))));
+                 "r"(num_bytes), "r"(static_cast<uint32_t>(__cvta_generic_to_shared(ptr))) : "memory");
 }
 
 __forceinline__ __device__ void mbarrier_wait_and_flip_phase(mbarrier* ptr, arrival_phase& phase) {
@@ -78,7 +78,7 @@ __forceinline__ __device__ void mbarrier_wait_and_flip_phase(mbarrier* ptr, arri
         "DONE: \n\t"
         "}" ::
         "r"(static_cast<uint32_t>(__cvta_generic_to_shared(ptr))),
-        "r"(phase), "r"(0x989680));
+        "r"(phase), "r"(0x989680) : "memory");
     phase ^= 1;
 }
 
@@ -205,14 +205,14 @@ __forceinline__ __device__ void cp_async_ca(const dtype_t* gmem_src, const dtype
 
 __forceinline__ __device__ void cp_async_mbarrier_arrive(mbarrier* ptr) {
     asm volatile("cp.async.mbarrier.arrive.shared::cta.b64 [%0];\n" ::
-                 "r"(static_cast<uint32_t>(__cvta_generic_to_shared(ptr))));
+                 "r"(static_cast<uint32_t>(__cvta_generic_to_shared(ptr))) : "memory");
 }
 
 /// Barriers
 template <int kNumThreads>
 __forceinline__ __device__ void named_barrier(const int& idx) {
     // Equivalent to `barrier.sync.aligned`, which requires all threads run the same location of code
-    asm volatile("bar.sync %0, %1;" ::"r"(idx), "r"(kNumThreads));
+    asm volatile("bar.sync %0, %1;" ::"r"(idx), "r"(kNumThreads) : "memory");
 }
 
 template <int kNumThreads>
