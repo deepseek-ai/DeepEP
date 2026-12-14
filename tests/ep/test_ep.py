@@ -313,14 +313,12 @@ def test_dispatch_combine(buffer: deep_ep.EPBuffer, args: argparse.Namespace):
                     """
                     Get the number of valid destinations, with deduplication within each token and numbers within `[ignored_nums_l, ignored_nums_r)` being ignored
                     """
-                    dst_idx = dst_idx.clone()
                     ignore_mask = dst_idx == -1
                     if args.ignore_local_traffic and ignored_nums_l is not None:
                         assert ignored_nums_r is not None
                         ignore_mask |= ((dst_idx >= ignored_nums_l) & (dst_idx < ignored_nums_r))
                     dst_idx = dst_idx + torch.arange(0, dst_idx.shape[0], dtype=dst_idx.dtype, device=dst_idx.device).unsqueeze(-1) * (max_num_in_dst_idx + 1)  # So that different rows will have different values
-                    dst_idx[ignore_mask] = dst_idx[0][0].item()  # So that these `-1`s won't affect the count of unique numbers
-                    return torch.unique(dst_idx, sorted=False).numel()
+                    return torch.unique(dst_idx[~ignore_mask], sorted=False).numel()
                 
                 if not args.allow_multiple_reduction:
                     # No multiple reduction
@@ -342,7 +340,7 @@ def test_dispatch_combine(buffer: deep_ep.EPBuffer, args: argparse.Namespace):
                     # With `allow_multiple_reduction`, "combine" has exactly the same number of tokens as "dispatch"
                     num_scaleup_tokens = num_scaleup_recv_tokens
                     num_scaleout_tokens = num_scaleout_send_tokens
-                    if args.allow_hybrid_mode:
+                    if args.allow_hybrid_mode and num_scaleout_ranks > 1:
                         num_reduction_read_tokens = get_unique_and_valid_dst_count(topk_idx // num_experts_per_scaleout_rank)
                     else:
                         num_reduction_read_tokens = get_unique_and_valid_dst_count(topk_idx // num_experts_per_rank)
