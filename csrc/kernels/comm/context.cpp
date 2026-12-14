@@ -122,16 +122,20 @@ Context::Context(const int64_t& nccl_comm, const symmetric::shared_comm_t& share
     ncclDevCommRequirements_t reqs = NCCL_DEV_COMM_REQUIREMENTS_INITIALIZER;
     reqs.lsaMultimem = enable_lsa_multimem;
     if (get_env("EP_DISABLE_GIN", 0) == 0) {
+        const auto gin_type = allow_hybrid_mode ? props.railedGinType : props.ginType;
         EP_HOST_ASSERT(
-            (allow_hybrid_mode ? props.railedGinType : props.ginType) != NCCL_GIN_TYPE_NONE and
+            gin_type != NCCL_GIN_TYPE_NONE and
             "NCCL GIN is unavailable. This is usually due to a network configuration issue, "
             "such as `allow_hybrid_mode=0` (disable direct RDMA kernels) in multi-plane network.");
         EP_HOST_ASSERT(
-            props.ginSupport[NCCL_GIN_TYPE_GDAKI] and
-            "NCCL GDAKI is unavailable for this communicator.");
+            static_cast<int>(gin_type) >= 0 and static_cast<int>(gin_type) < NCCL_GIN_MAX_TYPES and
+            props.ginSupport[gin_type] and
+            "Selected NCCL GIN backend is unavailable for this communicator.");
 
         gin_min_stride = props.ginMinStride;
-        reqs.ginType = NCCL_GIN_TYPE_GDAKI;
+        reqs.ginType = gin_type;
+        // Propagate the runtime-selected GIN backend to DeepJIT for single-backend kernel specialization.
+        set_jit_gin_type(gin_type);
         reqs.ginContextCount = num_allocated_qps;
         reqs.ginExclusiveContexts = true;
         reqs.ginQueueDepth = qp_depth > 0 ? qp_depth : kDefaultQPDepth;
