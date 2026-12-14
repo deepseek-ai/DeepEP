@@ -53,7 +53,7 @@ template <int kNumRDMARanks, int kNumNVLRanks,
           int kNumMultimemWarps = kNumMultimemWarpsPerGroup * kNumIssueWarps,
           int kNumThreads = (kNumMultimemWarps + kNumIssueWarps + kNumReduceWarps + kNumBroadcastWarps) * 32>
 __global__ void __launch_bounds__(kNumThreads, 1)
-hybrid_all_reduce(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t window,
+hybrid_all_reduce(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t data_window, const ncclWindow_t signal_window,
                   void* workspace_ptr, void* buffer, void* buffer_multimem,
                   const float scale,
                   const int num_buckets,
@@ -111,7 +111,7 @@ hybrid_all_reduce(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t window,
         warp_idx / kNumMultimemWarpsPerGroup : (warp_idx - kNumMultimemWarps) % kNumChannels;
     const auto [qp_idx, sharing_mode] =
         comm::get_qp_mode<kNumSMs, kNumQPs, kNumChannels>(sm_idx, channel_idx);
-    const comm::NCCLGin gin(nccl_dev_comm, window, qp_idx, sharing_mode);
+    const comm::NCCLGin gin(nccl_dev_comm, data_window, signal_window, qp_idx, sharing_mode);
 
     // Shared memory and mbarriers
     extern __shared__ __align__(kNumTMAAlignmentBytes) int8_t smem[];
@@ -123,7 +123,7 @@ hybrid_all_reduce(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t window,
     const auto bcst_head = signals.counters;
     const auto rs_tail = bcst_head + kNumRDMARanks * kNumSlots;
     const auto ag_tail = rs_tail + kNumRDMARanks * kNumSlots;
-    const auto chunks = layout::ChunkView2D<kNumRDMARanks, kNumSlots, kNumChunkBytes>{workspace.chunk_storage};
+    const auto chunks = layout::ChunkView2D<kNumRDMARanks, kNumSlots, kNumChunkBytes>{layout::get_bucket_chunk_storage(buffer)};
 
     // Every launch starts with fresh signal counters
     EP_STATIC_ASSERT(sizeof(layout::AllReduceSignals) % sizeof(int4) == 0 and
@@ -198,10 +198,10 @@ hybrid_all_reduce(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t window,
                     if (owner == rdma_rank_idx) {
                         ptx::red_add_rel_gpu(tail, 1);
                     } else {
-                        gin.put<ncclTeamTagRail>(
+                        gin.put_data<ncclTeamTagRail>(
                             chunks.get_chunk_ptr(rdma_rank_idx, slot), math::advance_ptr<void>(buffer, iterator.bucket.offset + iterator.chunk_offset_in_bucket),
                             iterator.num_chunk_bytes, owner, 0,
-                            ncclGin_StrongVASignalAdd{window, gin.get_sym_offset(tail), 1});
+                            gin.make_strong_signal_add(tail, 1));
                     }
                 }
                 __syncwarp();
@@ -262,10 +262,10 @@ hybrid_all_reduce(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t window,
                 #pragma unroll 1
                 for (int d = lane_idx; lane_idx < kNumEmissionLanes and d < kNumRDMARanks - 1; d += kNumEmissionLanes) {
                     const int peer = (rdma_rank_idx + 1 + d) % kNumRDMARanks;
-                    gin.put<ncclTeamTagRail>(
+                    gin.put_data<ncclTeamTagRail>(
                         math::advance_ptr<void>(buffer, iterator.bucket.offset + iterator.chunk_offset_in_bucket),
                         out, iterator.num_chunk_bytes, peer, 0,
-                        ncclGin_StrongVASignalAdd{window, gin.get_sym_offset(ag_tail + global_reduce_warp_idx * kNumRDMARanks + rdma_rank_idx), 1});
+                        gin.make_strong_signal_add(ag_tail + global_reduce_warp_idx * kNumRDMARanks + rdma_rank_idx, 1));
                 }
                 __syncwarp();
             }

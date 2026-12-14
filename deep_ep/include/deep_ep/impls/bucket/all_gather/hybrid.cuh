@@ -12,7 +12,7 @@ template <int kNumRDMARanks, int kNumNVLRanks, int kNumThreads,
           int64_t kNumTimeoutCycles, int kContextIdx,
           int kNumQPsPerChunk = layout::AllGatherSignals::kNumQPsPerChunk>
 __global__ void __launch_bounds__(kNumThreads, 1)
-hybrid_all_gather(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t window,
+hybrid_all_gather(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t data_window, const ncclWindow_t signal_window,
                   void* workspace_ptr, void* buffer,
                   const int num_buckets, const int num_chunks, const int num_chunk_bytes,
                   const int rdma_rank_idx, const int nvl_rank_idx, const int rank_idx,
@@ -27,7 +27,7 @@ hybrid_all_gather(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t window,
     const auto warp_idx = ptx::get_warp_idx();
 
     // NOTES: all QPs of this SM are only used by this CTA, the QP index only matters for the issuing warps
-    const comm::NCCLGin gin(nccl_dev_comm, window, warp_idx % kNumQPsPerChunk, NCCL_GIN_RESOURCE_SHARING_CTA);
+    const comm::NCCLGin gin(nccl_dev_comm, data_window, signal_window, warp_idx % kNumQPsPerChunk, NCCL_GIN_RESOURCE_SHARING_CTA);
     auto& bucket_signals = static_cast<layout::BucketWorkspace*>(workspace_ptr)->signals[kContextIdx];
     auto& signals = bucket_signals.all_gather;
 
@@ -64,13 +64,10 @@ hybrid_all_gather(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t window,
                 const auto num_bytes = min(num_bytes_per_qp, num_bytes_in_chunk - qp_offset);
 
                 // NOTES: always signal even if this QP has nothing to send, so that the CE waits stay uniform
-                const ncclGin_WeakVASignalInc remote_action {
-                    .signalWindow = window,
-                    .signalOffset = gin.get_sym_offset(signals.tails[warp_idx] + chunk_idx),
-                };
+                const auto remote_action = gin.make_weak_signal_inc(signals.tails[warp_idx] + chunk_idx);
                 if (num_bytes > 0) {
                     const auto ptr = math::advance_ptr(shard_ptr, chunk_offset + qp_offset);
-                    gin.put<ncclTeamTagRail>(ptr, ptr, num_bytes, sm_idx, 0, remote_action);
+                    gin.put_data<ncclTeamTagRail>(ptr, ptr, num_bytes, sm_idx, 0, remote_action);
                 } else {
                     gin.signal<ncclTeamTagRail>(sm_idx, remote_action);
                 }

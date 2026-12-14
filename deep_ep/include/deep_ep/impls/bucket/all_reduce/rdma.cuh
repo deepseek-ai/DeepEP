@@ -19,7 +19,7 @@ template <int kNumRanks, int kNumSMs,
           int kNumGlobalReduceWarps = kNumSMs * kNumReduceWarps,
           int kNumGlobalThreads = kNumSMs * kNumThreads>
 __global__ void __launch_bounds__(kNumThreads, 1)
-rdma_all_reduce(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t window,
+rdma_all_reduce(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t data_window, const ncclWindow_t signal_window,
                 void* workspace_ptr, void* buffer,
                 const float scale,
                 const int num_buckets,
@@ -52,7 +52,7 @@ rdma_all_reduce(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t window,
     constexpr int kNumChannelsPerSM = kNumIssueWarps + kNumReduceWarps;
     const auto [qp_idx, sharing_mode] =
         comm::get_qp_mode<kNumSMs, kNumQPs, kNumChannelsPerSM>(sm_idx, warp_idx);
-    const comm::NCCLGin gin(nccl_dev_comm, window, qp_idx, sharing_mode);
+    const comm::NCCLGin gin(nccl_dev_comm, data_window, signal_window, qp_idx, sharing_mode);
 
     // Construct workspace layouts
     auto& workspace = *static_cast<layout::BucketWorkspace*>(workspace_ptr);
@@ -84,7 +84,7 @@ rdma_all_reduce(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t window,
                       kNumTimeoutCycles, comm::kKernelBarrierTag, false, true, true>(
         gin, barrier_signals, rank_idx, 0, sm_idx, thread_idx);
 
-    const auto chunks = layout::ChunkView2D<kNumRanks, kNumSlotsPerRank, kNumChunkBytes>{workspace.chunk_storage};
+    const auto chunks = layout::ChunkView2D<kNumRanks, kNumSlotsPerRank, kNumChunkBytes>{layout::get_bucket_chunk_storage(buffer)};
 
     if (warp_idx < kNumIssueWarps) {
         // Each issue warp sends its chunks through a single elected lane and GIN channel
@@ -120,14 +120,10 @@ rdma_all_reduce(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t window,
 
                 const auto src_ptr = math::advance_ptr(
                     buffer, iterator.bucket.offset + iterator.chunk_offset_in_bucket);
-                gin.put<ncclTeamTagRail>(
+                gin.put_data<ncclTeamTagRail>(
                     chunks.get_chunk_ptr(rank_idx, slot_idx),
                     src_ptr, iterator.num_chunk_bytes, dst_rank_idx, 0,
-                    ncclGin_StrongVASignalAdd {
-                        .signalWindow = window,
-                        .signalOffset = gin.get_sym_offset(rs_tail_ptr),
-                        .value = 1,
-                    });
+                    gin.make_strong_signal_add(rs_tail_ptr, 1));
             }
         }
     } else {
@@ -187,11 +183,7 @@ rdma_all_reduce(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t window,
                     ptx::tma_store_wait();
                     gin.signal<ncclTeamTagRail>(
                         src_rank_idx,
-                        ncclGin_StrongVASignalAdd {
-                            .signalWindow = window,
-                            .signalOffset = gin.get_sym_offset(rs_head_ptr),
-                            .value = 1,
-                        });
+                        gin.make_strong_signal_add(rs_head_ptr, 1));
                 }
                 __syncwarp();
             }
@@ -233,11 +225,7 @@ rdma_all_reduce(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t window,
                 if (ptx::elect_one_sync()) {
                     gin.signal<ncclTeamTagRail>(
                         src_rank_idx,
-                        ncclGin_StrongVASignalAdd {
-                            .signalWindow = window,
-                            .signalOffset = gin.get_sym_offset(rs_head_ptr),
-                            .value = 1,
-                        });
+                        gin.make_strong_signal_add(rs_head_ptr, 1));
                 }
             }
             __syncwarp();
@@ -245,7 +233,7 @@ rdma_all_reduce(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t window,
             // Broadcast the reduced chunk to every peer
             for (int i = lane_idx; i < kNumRanks - 1; i += 32) {
                 const int dst_rank_idx = (rank_idx + i + 1) % kNumRanks;
-                gin.put<ncclTeamTagRail>(out_ptr, out_ptr, iterator.num_chunk_bytes, dst_rank_idx);
+                gin.put_data<ncclTeamTagRail>(out_ptr, out_ptr, iterator.num_chunk_bytes, dst_rank_idx);
             }
             __syncwarp();
         }

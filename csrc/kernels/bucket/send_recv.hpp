@@ -38,6 +38,7 @@ static void launch_send_recv(const comm::Context& context,
                              const int& context_idx,
                              int num_sms,
                              const at::cuda::CUDAStream& stream) {
+    auto* const storage = layout::get_bucket_storage_ptr(context.buffer);
     if (use_hybrid_send_recv(context)) {
         EP_HOST_ASSERT(num_sms >= 2 and num_sms <= jit->device.get_num_sms());
 
@@ -76,7 +77,7 @@ static void __instantiate_kernel() {{
                 .block_dim = dim3(num_threads, 1, 1),
                 .cooperative = true,
             },
-            context.dev_comm, context.window, context.workspace, context.buffer,
+            context.dev_comm, context.data_window, context.signal_window, context.workspace, storage,
             num_nvl_send_entries, num_rdma_send_entries,
             nvl_send_entries, rdma_send_entries);
         return;
@@ -100,13 +101,13 @@ static void __instantiate_kernel() {{
                 .grid_dim = dim3(num_sms, 1, 1),
                 .block_dim = dim3(num_threads, 1, 1),
             },
-            context.dev_comm, context.window, context.buffer,
+            context.dev_comm, context.data_window, storage,
             num_rdma_send_entries, rdma_send_entries);
 
         // Handle self copy separately
         for (int entry_idx = 0; entry_idx < num_rdma_send_entries; ++ entry_idx) {
             const auto& entry = rdma_send_entries[entry_idx];
-            auto* const dst_ptr = math::advance_ptr(context.buffer, entry.dst_offset);
+            auto* const dst_ptr = math::advance_ptr(storage, entry.dst_offset);
             if (entry.src_rank_idx == entry.dst_rank_idx and entry.src_ptr != dst_ptr)
                 CUDA_RUNTIME_CHECK(cudaMemcpyAsync(
                     dst_ptr, entry.src_ptr, entry.num_bytes, cudaMemcpyDeviceToDevice, stream));
@@ -123,7 +124,7 @@ static void __instantiate_kernel() {{
             const auto& entry = nvl_send_entries[entry_idx];
             src_ptrs.push_back(entry.src_ptr);
             dst_ptrs.push_back(context.get_sym_ptr(
-                math::advance_ptr(context.buffer, entry.dst_offset), entry.dst_rank_idx));
+                math::advance_ptr(storage, entry.dst_offset), entry.dst_rank_idx));
             sizes.push_back(entry.num_bytes);
         }
 

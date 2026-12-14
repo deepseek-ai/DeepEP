@@ -29,7 +29,7 @@ rdma_all_gather(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t window,
     auto& barrier_signals = workspace.signals[kContextIdx].barrier;
 
     // Entry barrier: all ranks have their local shard in place.
-    const comm::NCCLGin gin(nccl_dev_comm, window);
+    const comm::NCCLGin gin(nccl_dev_comm, window, nullptr);
     comm::gpu_barrier<true, kNumRanks, 1,
                       kNumSMs, kNumThreads, 1,
                       kNumTimeoutCycles, comm::kKernelBarrierTag, false, true, true>(
@@ -42,7 +42,7 @@ rdma_all_gather(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t window,
         for (int bucket_idx = lane_idx; bucket_idx < num_buckets; bucket_idx += 32) {
             const auto& [offset, num_bytes] = buckets[bucket_idx];
             const auto ptr = math::advance_ptr(buffer, offset + rank_idx * num_bytes);
-            gin.put<ncclTeamTagRail>(ptr, ptr, num_bytes, dst_rank_idx);
+            gin.put_data<ncclTeamTagRail>(ptr, ptr, num_bytes, dst_rank_idx);
         }
         __syncwarp();
     }

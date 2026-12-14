@@ -109,7 +109,7 @@ template <int kNumSMs,
           int kNumQPs,
           int64_t kNumTimeoutCycles>
 __global__ void __launch_bounds__(32, 1)
-pp_send_impl(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t nccl_window,
+pp_send_impl(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t data_window, const ncclWindow_t signal_window,
              void* x, const int64_t num_x_bytes,
              void* buffer, void* workspace,
              const int rank_idx, const int dst_rank_idx,
@@ -148,17 +148,13 @@ pp_send_impl(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t nccl_window,
         // Split buffer among QPs
         const auto num_bytes_per_qp = num_x_bytes / kNumQPs / kNumRDMAAlignmentBytes * kNumRDMAAlignmentBytes;
         for (int context_idx = sm_idx; context_idx < kNumQPs; context_idx += kNumSMs) {
-            const auto gin = comm::NCCLGin(nccl_dev_comm, nccl_window, context_idx, NCCL_GIN_RESOURCE_SHARING_CTA);
+            const auto gin = comm::NCCLGin(nccl_dev_comm, data_window, signal_window, context_idx, NCCL_GIN_RESOURCE_SHARING_CTA);
             const auto offset = context_idx * num_bytes_per_qp;
             const auto num_bytes = context_idx == kNumQPs - 1 ? num_x_bytes - offset : num_bytes_per_qp;
-            const ncclGin_StrongVASignalAdd remote_action {
-                .signalWindow = nccl_window,
-                .signalOffset = gin.get_sym_offset(&pp.arrival[local_idx_in_dst][context_idx]),
-                .value = 1,
-            };
+            const auto remote_action = gin.make_strong_signal_add(&pp.arrival[local_idx_in_dst][context_idx], 1);
             // Always signal, as the receiver waits on every QP even if it has no data
             if (num_bytes > 0) {
-                gin.put<ncclTeamTagWorld>(
+                gin.put_data<ncclTeamTagWorld>(
                     math::advance_ptr(recv_buffer_ptr, offset), math::advance_ptr(send_buffer_ptr, offset),
                     num_bytes, dst_rank_idx, 0, remote_action);
             } else {
@@ -178,7 +174,7 @@ template <int kNumSMs,
           int kNumQPs,
           int64_t kNumTimeoutCycles>
 __global__ void __launch_bounds__(32, 1)
-pp_recv_impl(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t nccl_window,
+pp_recv_impl(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t data_window, const ncclWindow_t signal_window,
              void* x, const int64_t num_x_bytes,
              void* buffer, void* workspace,
              const int rank_idx, const int src_rank_idx,
@@ -191,7 +187,7 @@ pp_recv_impl(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t nccl_window,
     EP_STATIC_ASSERT(kNumQPs > 0 and kNumQPs <= 2, "Invalid number of PP QPs");
 
     // Gin handle
-    const auto gin = comm::NCCLGin(nccl_dev_comm, nccl_window, 0, NCCL_GIN_RESOURCE_SHARING_CTA);
+    const auto gin = comm::NCCLGin(nccl_dev_comm, data_window, signal_window, 0, NCCL_GIN_RESOURCE_SHARING_CTA);
 
     // Buffer offsets
     const auto recv_count = pp.recv_count[src_idx_in_local];
@@ -224,11 +220,7 @@ pp_recv_impl(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t nccl_window,
     if (sm_idx == 0 and ptx::elect_one_sync()) {
         gin.signal<ncclTeamTagWorld>(
             src_rank_idx,
-            ncclGin_StrongVASignalAdd {
-                .signalWindow = nccl_window,
-                .signalOffset = gin.get_sym_offset(&pp.release[local_idx_in_src]),
-                .value = 1,
-            });
+            gin.make_strong_signal_add(&pp.release[local_idx_in_src], 1));
         pp.recv_count[src_idx_in_local] += 1;
     }
 }

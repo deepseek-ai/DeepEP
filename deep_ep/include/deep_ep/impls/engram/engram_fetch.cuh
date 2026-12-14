@@ -92,7 +92,7 @@ engram_fetch_impl(
         const auto doorbell_threshold = kFlushDepth >= num_active_peer_context_warps
             ? kFlushDepth / num_active_peer_context_warps : 1;
         const auto gin = comm::NCCLGin(
-            nccl_dev_comm, nccl_window, issue_layout.gin_context_idx, NCCL_GIN_RESOURCE_SHARING_GPU);
+            nccl_dev_comm, nccl_window, nullptr, issue_layout.gin_context_idx, NCCL_GIN_RESOURCE_SHARING_GPU);
         auto& workspace = *static_cast<layout::EngramWorkspace*>(workspace_ptr);
         auto* warp_pending_requests = pending_requests[warp_idx];
 
@@ -123,7 +123,7 @@ engram_fetch_impl(
                         layer_idx, entry_idx, kNumMaxTokens);
                     gin.get<ncclTeamTagWorld, ncclCoopThread, ncclGin_SegmentMixed>(
                         storage_windows[intra_peer_rank_idx], src_byte_offset,
-                        nccl_window, gin.get_sym_offset(math::advance_ptr(fetched, dst_byte_offset)),
+                        nccl_window, gin.get_data_offset(math::advance_ptr(fetched, dst_byte_offset)),
                         engram_layout_t::kNumHiddenBytes,
                         rdma_peer_rank,
                         options);
@@ -212,7 +212,7 @@ engram_fetch_impl(
 
         const auto sf_warp_idx = sm_idx * kNumSFWarpsPerSM + warp_idx - kNumIssueWarpsPerSM;
         const auto num_entries = num_tokens * kNumEntriesPerToken;
-        const auto gin = comm::NCCLGin(nccl_dev_comm, nccl_window);
+        const auto gin = comm::NCCLGin(nccl_dev_comm, nccl_window, nullptr);
 
         const auto copy_sf_entry = [&](const int layer_idx, const int entry_idx) {
             const auto global_idx = __ldg(indices + layer_idx * num_entries + entry_idx);
@@ -221,7 +221,7 @@ engram_fetch_impl(
 
             const auto sf_row_idx = engram_layout_t::get_sf_row_idx(layer_idx, global_idx);
             const auto sf_shard_idx = engram_layout_t::get_sf_shard_idx(layer_idx, global_idx);
-            const auto* sf_shard = gin.get_sym_ptr<ncclTeamTagLsa>(const_cast<sf_pack_t*>(sf_shards), sf_shard_idx);
+            const auto* sf_shard = gin.get_data_ptr<ncclTeamTagLsa>(const_cast<sf_pack_t*>(sf_shards), sf_shard_idx);
             const auto* src = reinterpret_cast<const uint64_t*>(sf_shard + sf_row_idx * kNumSFPacks);
 
             uint64_t values[kNumVecs];

@@ -28,6 +28,7 @@ static void launch_all_gather(
     const int& context_idx,
     const float& nvl_bandwidth, const float& rdma_bandwidth,
     const at::cuda::CUDAStream& stream) {
+    auto* const storage = layout::get_bucket_storage_ptr(context.buffer);
     EP_HOST_ASSERT(num_buckets > 0 and num_buckets <= comm::kNumMaxBuckets);
     EP_HOST_ASSERT((context.num_rdma_ranks == 1 or not src_buckets.has_value()) and
                    "Out-of-buffer inputs are only supported by the pure NVLink path");
@@ -54,8 +55,8 @@ static void __instantiate_kernel() {{
                 .block_dim = dim3(kNumThreads, 1, 1),
                 .cooperative = true,
             },
-            context.dev_comm, context.window,
-            context.workspace, context.buffer,
+            context.dev_comm, context.data_window,
+            context.workspace, storage,
             num_buckets, buckets
         );
     } else if (context.num_rdma_ranks == 1) {
@@ -68,8 +69,8 @@ static void __instantiate_kernel() {{
                 const auto& [offset, num_bytes] = buckets[bucket_idx];
                 const auto shard_offset = offset + context.nvl_rank_idx * num_bytes;
                 const auto src_offset = src_buckets.has_value() ? (*src_buckets)[bucket_idx].offset : shard_offset;
-                dst_ptrs.push_back(context.get_sym_ptr(math::advance_ptr(context.buffer, shard_offset), peer_rank_idx));
-                src_ptrs.push_back(math::advance_ptr(context.buffer, src_offset));
+                dst_ptrs.push_back(context.get_sym_ptr(math::advance_ptr(storage, shard_offset), peer_rank_idx));
+                src_ptrs.push_back(math::advance_ptr(storage, src_offset));
                 sizes.push_back(num_bytes);
             }
         }
@@ -81,8 +82,8 @@ static void __instantiate_kernel() {{
             if ((*src_buckets)[bucket_idx].offset == shard_offset)
                 continue;
 
-            dst_ptrs.push_back(math::advance_ptr(context.buffer, shard_offset));
-            src_ptrs.push_back(math::advance_ptr(context.buffer, (*src_buckets)[bucket_idx].offset));
+            dst_ptrs.push_back(math::advance_ptr(storage, shard_offset));
+            src_ptrs.push_back(math::advance_ptr(storage, (*src_buckets)[bucket_idx].offset));
             sizes.push_back(num_bytes);
         }
 
@@ -147,8 +148,8 @@ static void __instantiate_kernel() {{
                 .block_dim = dim3(kNumThreads, 1, 1),
                 .cooperative = true,
             },
-            context.dev_comm, context.window,
-            context.workspace, context.buffer,
+            context.dev_comm, context.data_window, context.signal_window,
+            context.workspace, storage,
             num_buckets, num_chunks, num_chunk_bytes, context.rdma_rank_idx, context.nvl_rank_idx, context.rank_idx,
             buckets
         );
@@ -158,13 +159,13 @@ static void __instantiate_kernel() {{
         lsa_buffers.reserve(context.num_nvl_ranks - 1);
         for (int rank_offset = 1; rank_offset < context.num_nvl_ranks; ++ rank_offset) {
             const int peer_rank_idx = (context.nvl_rank_idx + rank_offset) % context.num_nvl_ranks;
-            lsa_buffers.push_back(context.get_sym_ptr(context.buffer, peer_rank_idx));
+            lsa_buffers.push_back(context.get_sym_ptr(storage, peer_rank_idx));
         }
 
         std::vector<size_t> sizes;
         std::vector<void*> dst_ptrs, src_ptrs;
         const auto push_to_nvl_peers = [&](const int64_t& src_offset, const size_t& num_bytes) {
-            const auto src_ptr = math::advance_ptr(context.buffer, src_offset);
+            const auto src_ptr = math::advance_ptr(storage, src_offset);
             for (const auto& lsa_buffer: lsa_buffers) {
                 src_ptrs.push_back(src_ptr);
                 dst_ptrs.push_back(math::advance_ptr(lsa_buffer, src_offset));

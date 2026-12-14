@@ -20,7 +20,7 @@ barrier_impl(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t nccl_window, 
     const auto sm_idx = static_cast<int>(blockIdx.x), thread_idx = static_cast<int>(threadIdx.x);
 
     auto& barrier_signals = *static_cast<layout::BarrierSignals*>(signals);
-    const auto gin = NCCLGin(nccl_dev_comm, nccl_window, 0);
+    const auto gin = NCCLGin(nccl_dev_comm, nullptr, nccl_window, 0);
     if constexpr (kSequential) {
         // Scaleout barrier
         if constexpr (kNumScaleoutRanks > 1)
