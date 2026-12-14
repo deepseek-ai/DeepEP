@@ -1,6 +1,9 @@
 #pragma once
 
+#include <cstdint>
+
 #include <deep_ep/common/compiled.cuh>
+#include <deep_ep/common/math.cuh>
 #include <deep_ep/common/ptx.cuh>
 #include <deep_ep/layout/ep/token.cuh>
 
@@ -11,6 +14,7 @@ namespace deep_ep::ep {
 
 template <bool kUseExpandedLayout, bool kAllowMultipleReduction,
           bool kOutputFP32,
+          bool kDirectStore,
           int kNumSMs, int kNumWarps,
           // TODO: merge these two variables into one (ensure the whole file does not contain "scaleup")
           int kNumScaleoutRanks, int kNumScaleupRanks,
@@ -34,11 +38,14 @@ combine_reduce_epilogue_impl(void* combined_x,
     constexpr int kNumExpertsPerRank = kNumExperts / (kNumScaleupRanks * kNumScaleoutRanks);
     constexpr int kNumOutputBytes = kHidden * (kOutputFP32 ? sizeof(float) : sizeof(nv_bfloat16));
     EP_STATIC_ASSERT(kNumExperts % (kNumScaleupRanks * kNumScaleoutRanks) == 0, "Invalid number of experts or ranks");
+    EP_STATIC_ASSERT(kNumHiddenBytes % 128 == 0, "Invalid hidden bytes");
 
     // Utils
     const auto sm_idx = static_cast<int>(blockIdx.x);
+    const auto num_ctas = kDirectStore ? static_cast<int>(gridDim.x) : kNumSMs;
     const auto warp_idx = ptx::get_warp_idx(), lane_idx = ptx::get_lane_idx();
-    const auto global_warp_idx = warp_idx * kNumSMs + sm_idx;   // NOTES: Here we prioritize distributing tasks to different SMs to ensure that the last wave is evenly concentrated on each SM.
+    const auto global_warp_idx = warp_idx * num_ctas + sm_idx;
+    const int num_total_warps = kNumWarps * num_ctas;
 
     // Load buffers from scale-out or scale-up ranks
     extern __shared__ __align__(kNumTMAAlignmentBytes) int8_t smem[];
@@ -61,10 +68,10 @@ combine_reduce_epilogue_impl(void* combined_x,
     // NOTES: PDL is used, please do not use `__ldg`
     cudaGridDependencySynchronize();
 
-    // Read from buffers and do reduction
-    for (int token_idx = global_warp_idx; token_idx < num_combined_tokens; token_idx += kNumWarps * kNumSMs) {
-        // Preprocess all indices
-        int stored_dst_rank_idx = -1, stored_dst_expert_idx = -1;
+    auto prepare_topk = [&](const int& token_idx, int (&topk_slot_idx)[kNumTokensInLayout],
+                            int& stored_dst_rank_idx) -> int {
+        stored_dst_rank_idx = -1;
+        int stored_dst_expert_idx = -1;
         EP_STATIC_ASSERT(kNumTopk <= 32, "Too many top-k selections");
         if (lane_idx < kNumTopk) {
             stored_dst_expert_idx = static_cast<int>(combined_topk_idx[token_idx * kNumTopk + lane_idx]);
@@ -73,61 +80,28 @@ combine_reduce_epilogue_impl(void* combined_x,
         }
         __syncwarp();
 
-        // Sort valid top-k indices to front
         const auto [should_deduplicate, deduplicate_key] = [&]() -> std::pair<bool, int> {
             if constexpr (kUseExpandedLayout and not kAllowMultipleReduction) {
-                // Activations are never reduced before
                 return {false, 0};
             } else if constexpr (kNumScaleoutRanks != 1 and not kUseExpandedLayout and not kAllowMultipleReduction) {
-                // Hybrid mode without expanded layout and multiple reduction. Should deduplicate on a per-rank basis
                 return {true, stored_dst_expert_idx >= 0 ? stored_dst_expert_idx / kNumExpertsPerRank : -1};
             } else {
-                // Should deduplicate on a per-rank (for non-hybrid mode) or a per-scale-rank (for hybrid mode) basis
                 return {true, stored_dst_rank_idx};
             }
         }();
-        auto reduce_valid_mask = should_deduplicate ?
+        const auto reduce_valid_mask = should_deduplicate ?
             ptx::gather(ptx::deduplicate(deduplicate_key, lane_idx) and stored_dst_rank_idx >= 0) :
             ptx::gather(stored_dst_rank_idx >= 0);
-        int topk_slot_idx[kNumTokensInLayout];
         compute_topk_slots(
             topk_slot_idx, reduce_valid_mask,
             [=](const int& idx) {
                 return kUseRankLayout ? ptx::exchange(stored_dst_rank_idx, idx) : idx;
             }
         );
+        return __popc(reduce_valid_mask);
+    };
 
-        // Iterate over per-hidden-chunk stage
-        using combine_vec_t = typename CombineVecTraits<kHidden * sizeof(nv_bfloat16)>::vec_t;
-        constexpr int kHiddenVec = kHidden * sizeof(nv_bfloat16) / sizeof(combine_vec_t);
-        constexpr int kUnrollFactor = get_max_unroll_factor<kHiddenVec, 4>();
-        combine_reduce<kHiddenVec, kUnrollFactor, kNumTokensInLayout, kOutputFP32>(
-            lane_idx, topk_slot_idx, static_cast<combine_vec_t*>(tma_buffer.get_base_ptr()),
-            /* Get source base */ [=](const int& slot_idx) {
-                return static_cast<combine_vec_t*>(
-                    comm_buffer.get_rank_buffer(slot_idx).get_token_buffer(token_idx).get_base_ptr());
-            },
-            /* Wait buffer release */ [=]() {
-                ptx::tma_store_wait_read();
-                __syncwarp();
-            },
-            /* Bias 0 */ bias_0 == nullptr ?
-                nullptr : static_cast<combine_vec_t*>(bias_0_buffer.get_token_buffer(token_idx).get_base_ptr()),
-            /* Bias 1 */ bias_1 == nullptr ?
-                nullptr : static_cast<combine_vec_t*>(bias_1_buffer.get_token_buffer(token_idx).get_base_ptr())
-        );
-        ptx::tma_store_fence();
-        __syncwarp();
-
-        // Issue TMA copy
-        if (ptx::elect_one_sync()) {
-            ptx::tma_store_1d(output_buffer.get_token_buffer(token_idx).get_base_ptr(),
-                              tma_buffer.get_base_ptr(), kNumOutputBytes);
-            ptx::tma_store_commit();
-        }
-        __syncwarp();
-
-        // Write top-k weights
+    auto write_topk_weights = [&](const int& token_idx, const int& stored_dst_rank_idx) {
         if (combined_topk_weights != nullptr) {
             const auto master_lane_idx = ptx::get_master_lane_idx(ptx::match(stored_dst_rank_idx));
             if (lane_idx < kNumTopk) {
@@ -140,7 +114,93 @@ combine_reduce_epilogue_impl(void* combined_x,
                 }
                 combined_topk_weights[token_idx * kNumTopk + lane_idx] = value;
             }
+            if constexpr (not kDirectStore)
+                __syncwarp();
+        }
+    };
+
+    using combine_vec_t = typename CombineVecTraits<kNumHiddenBytes>::vec_t;
+    constexpr int kHiddenVec = kNumHiddenBytes / sizeof(combine_vec_t);
+    constexpr int kUnrollFactor = get_max_unroll_factor<kHiddenVec, 4>();
+
+    if constexpr (kDirectStore) {
+        auto run_chunked = [&]<typename chunk_vec_t, int kChunkVec, int kChunkUnroll, int kNumChunks>() {
+            const int total_tasks = num_combined_tokens * kNumChunks;
+            for (int task_idx = global_warp_idx; task_idx < total_tasks; task_idx += num_total_warps) {
+                const int token_idx = task_idx / kNumChunks;
+                const int chunk_idx = task_idx % kNumChunks;
+
+                int stored_dst_rank_idx = -1;
+                int topk_slot_idx[kNumTokensInLayout];
+                const int num_valid_slots = prepare_topk(token_idx, topk_slot_idx, stored_dst_rank_idx);
+
+                const int hidden_bf16_byte_offset = chunk_idx * (kChunkVec * static_cast<int>(sizeof(chunk_vec_t)));
+                const int hidden_out_byte_offset = hidden_bf16_byte_offset * (kOutputFP32 ? 2 : 1);
+                combine_reduce_direct<kChunkVec, kChunkUnroll, kNumTokensInLayout, kOutputFP32, chunk_vec_t>(
+                    lane_idx, topk_slot_idx, num_valid_slots,
+                    math::advance_ptr<chunk_vec_t>(output_buffer.get_token_buffer(token_idx).get_base_ptr(), hidden_out_byte_offset),
+                    [=](const int& slot_idx) {
+                        return math::advance_ptr<chunk_vec_t>(
+                            comm_buffer.get_rank_buffer(slot_idx).get_token_buffer(token_idx).get_base_ptr(),
+                            hidden_bf16_byte_offset);
+                    },
+                    bias_0 == nullptr ? nullptr : math::advance_ptr<chunk_vec_t>(
+                        bias_0_buffer.get_token_buffer(token_idx).get_base_ptr(), hidden_bf16_byte_offset),
+                    bias_1 == nullptr ? nullptr : math::advance_ptr<chunk_vec_t>(
+                        bias_1_buffer.get_token_buffer(token_idx).get_base_ptr(), hidden_bf16_byte_offset)
+                );
+                if (chunk_idx == 0)
+                    write_topk_weights(token_idx, stored_dst_rank_idx);
+            }
+        };
+
+        constexpr int kNumChunks128 = kNumHiddenBytes / 128;
+        constexpr int kVecChunkVec = 32;
+        constexpr int kNumVecChunks = kHiddenVec / kVecChunkVec;
+        constexpr int kStageChunkVec = kUnrollFactor * 32;
+        constexpr int kNumStageChunks = kHiddenVec / kStageChunkVec;
+
+        if (num_combined_tokens <= num_total_warps / kNumChunks128) {
+            run_chunked.template operator()<uint32_t, 32, 1, kNumChunks128>();
+        } else if (num_combined_tokens <= num_total_warps / kNumVecChunks) {
+            run_chunked.template operator()<combine_vec_t, kVecChunkVec, 1, kNumVecChunks>();
+        } else if (kNumStageChunks > 1 and num_combined_tokens < num_total_warps / 2) {
+            run_chunked.template operator()<combine_vec_t, kStageChunkVec, kUnrollFactor, kNumStageChunks>();
+        } else {
+            run_chunked.template operator()<combine_vec_t, kHiddenVec, kUnrollFactor, 1>();
+        }
+    } else {
+        for (int token_idx = global_warp_idx; token_idx < num_combined_tokens; token_idx += kNumWarps * kNumSMs) {
+            int stored_dst_rank_idx = -1;
+            int topk_slot_idx[kNumTokensInLayout];
+            prepare_topk(token_idx, topk_slot_idx, stored_dst_rank_idx);
+
+            combine_reduce<kHiddenVec, kUnrollFactor, kNumTokensInLayout, kOutputFP32>(
+                lane_idx, topk_slot_idx, static_cast<combine_vec_t*>(tma_buffer.get_base_ptr()),
+                /* Get source base */ [=](const int& slot_idx) {
+                    return static_cast<combine_vec_t*>(
+                        comm_buffer.get_rank_buffer(slot_idx).get_token_buffer(token_idx).get_base_ptr());
+                },
+                /* Wait buffer release */ [=]() {
+                    ptx::tma_store_wait_read();
+                    __syncwarp();
+                },
+                /* Bias 0 */ bias_0 == nullptr ?
+                    nullptr : static_cast<combine_vec_t*>(bias_0_buffer.get_token_buffer(token_idx).get_base_ptr()),
+                /* Bias 1 */ bias_1 == nullptr ?
+                    nullptr : static_cast<combine_vec_t*>(bias_1_buffer.get_token_buffer(token_idx).get_base_ptr())
+            );
+            ptx::tma_store_fence();
             __syncwarp();
+
+            if (ptx::elect_one_sync()) {
+                ptx::tma_store_1d(output_buffer.get_token_buffer(token_idx).get_base_ptr(),
+                                  tma_buffer.get_base_ptr(), kNumOutputBytes);
+                ptx::tma_store_commit();
+            }
+            __syncwarp();
+
+            write_topk_weights(token_idx, stored_dst_rank_idx);
         }
     }
 }
