@@ -21,7 +21,7 @@ template <int kNumRanks, int kNumSMs,
           int kNumGlobalReduceWarps = kNumSMs * kNumReduceWarps,
           int kNumGlobalThreads = kNumSMs * kNumThreads>
 __global__ void __launch_bounds__(kNumThreads, 1)
-rdma_reduce_scatter(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t window,
+rdma_reduce_scatter(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t data_window, const ncclWindow_t signal_window,
                     void* workspace_ptr, void* buffer,
                     const float scale,
                     const int num_buckets,
@@ -70,13 +70,13 @@ rdma_reduce_scatter(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t window
         // Place credit QPs after send QPs, wrapping when the pool is shared.
         return (kNumGlobalIssueWarps * kNumSendQPsPerWarp + sm_idx * kNumReduceWarps + warp_idx - kNumIssueWarps) % kNumQPs;
     }();
-    const comm::NCCLGin gin(nccl_dev_comm, window, qp_idx);
+    const comm::NCCLGin gin(nccl_dev_comm, data_window, signal_window, qp_idx);
 
     auto& workspace = *static_cast<layout::BucketWorkspace*>(workspace_ptr);
     auto& bucket_signals = workspace.signals[kContextIdx];
     auto& barrier_signals = bucket_signals.barrier;
     auto& signals = bucket_signals.reduce_scatter;
-    const auto chunks = layout::ChunkView2D<kNumRanks, kNumSlotsPerRank, kNumBytesPerChunk>{workspace.chunk_storage};
+    const auto chunks = layout::ChunkView2D<kNumRanks, kNumSlotsPerRank, kNumBytesPerChunk>{layout::get_bucket_chunk_storage(buffer)};
 
     // Every launch starts a fresh receive-credit ring.
     const auto global_thread_idx = sm_idx * kNumThreads + thread_idx;
@@ -116,14 +116,10 @@ rdma_reduce_scatter(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t window
                 // Issue RDMA
                 if (lane_idx < num_batch_chunks) {
                     const auto src_ptr = math::advance_ptr(buffer, iterator.bucket.offset + dst_rank_idx * iterator.bucket.num_bytes + iterator.chunk_offset_in_bucket);
-                    gin.put<ncclTeamTagRail>(
+                    gin.put_data<ncclTeamTagRail>(
                         chunks.get_chunk_ptr(rank_idx, slot_idx),
                         src_ptr, iterator.num_chunk_bytes, dst_rank_idx, 0,
-                        ncclGin_StrongVASignalAdd {
-                            .signalWindow = window,
-                            .signalOffset = gin.get_sym_offset(tail_ptr),
-                            .value = 1
-                        });
+                        gin.make_strong_signal_add(tail_ptr, 1));
                 }
                 __syncwarp();
             }
@@ -276,7 +272,7 @@ template <int kNumRanks, int kNumSMs,
           int kNumReduceThreadsPerGroup = kNumReduceWarpsPerGroup * 32,
           int kNumGlobalThreads = kNumSMs * kNumThreads>
 __global__ void __launch_bounds__(kNumThreads, 1)
-rdma_reduce_scatter_bf16(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t window,
+rdma_reduce_scatter_bf16(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t data_window, const ncclWindow_t signal_window,
                     void* workspace_ptr, void* buffer,
                     const float scale,
                     const int num_buckets,
@@ -353,13 +349,13 @@ rdma_reduce_scatter_bf16(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t w
 
         return 0;
     }();
-    const comm::NCCLGin gin(nccl_dev_comm, window, qp_idx);
+    const comm::NCCLGin gin(nccl_dev_comm, data_window, signal_window, qp_idx);
 
     auto& workspace = *static_cast<layout::BucketWorkspace*>(workspace_ptr);
     auto& bucket_signals = workspace.signals[kContextIdx];
     auto& barrier_signals = bucket_signals.barrier;
     auto& signals = bucket_signals.reduce_scatter;
-    const auto chunks = layout::ChunkView2D<kNumRanks, kNumSlotsPerRank, kNumCommBytesPerChunk>{workspace.chunk_storage};
+    const auto chunks = layout::ChunkView2D<kNumRanks, kNumSlotsPerRank, kNumCommBytesPerChunk>{layout::get_bucket_chunk_storage(buffer)};
 
     // Every launch starts a fresh receive-credit ring.
     #pragma unroll
@@ -502,14 +498,10 @@ rdma_reduce_scatter_bf16(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t w
 
                     if (lane_idx < num_batch_chunks) {
                         const auto src_ptr = math::advance_ptr(buffer, iterator.bucket.offset + dst_rank_idx * num_bucket_bytes + chunk_offset_bytes);
-                        gin.put<ncclTeamTagRail>(
+                        gin.put_data<ncclTeamTagRail>(
                             chunks.get_chunk_ptr(rank_idx, slot_idx),
                             src_ptr, num_comm_chunk_bytes, dst_rank_idx, 0,
-                            ncclGin_StrongVASignalAdd {
-                                .signalWindow = window,
-                                .signalOffset = gin.get_sym_offset(tail_ptr),
-                                .value = 1
-                            });
+                            gin.make_strong_signal_add(tail_ptr, 1));
                     }
                     __syncwarp();
                 }

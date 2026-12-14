@@ -61,7 +61,7 @@ static void __instantiate_kernel() {{
             .cluster_dim = dim3(2 - (num_sms % 2), 1, 1),
             .cooperative = true,
         },
-        redundancy_mapping, context.dev_comm, context.window, context.workspace,
+        redundancy_mapping, context.dev_comm, context.data_window, context.signal_window, context.workspace,
         weight
     );
 }

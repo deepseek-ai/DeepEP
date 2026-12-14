@@ -52,7 +52,7 @@ static void __instantiate_kernel() {{
                             .block_dim = dim3(num_threads, 1, 1),
                             .cooperative = true,
                         },
-                topk_idx.data_ptr(), num_routes, context.rank_idx, qp_idx, context.dev_comm, context.window,
+                topk_idx.data_ptr(), num_routes, context.rank_idx, qp_idx, context.dev_comm, context.signal_window,
                 redundancy_mapping.data_ptr<int>(), remapped_topk_idx.data_ptr(), context.workspace);
 }
 

@@ -86,7 +86,7 @@ public:
             const auto num_allocated_qps = num_rdma_ranks == 1 ? 1 : kNumMaxQPs / num_rdma_ranks;
             contexts.emplace_back(std::make_shared<comm::Context>(
                 nccl_comms[i], symmetric::shared_comm_t{}, num_ranks[i], rank_indices[i],
-                num_workspace_bytes, num_storage_bytes, 0, true,
+                num_workspace_bytes, sizeof(layout::ChunkStorage) + num_storage_bytes, 0, true,
                 true, sl_idx, num_allocated_qps,
                 0, 0, num_gpu_timeout_secs, num_nvl_ranks > 1,
                 contexts.empty() ? nullptr : contexts.front()));
@@ -104,7 +104,7 @@ public:
         }
         main_context = contexts.front();
         storage = torch::from_blob(
-            main_context->buffer,
+            layout::get_bucket_storage_ptr(main_context->buffer),
             {num_storage_bytes},
             torch::TensorOptions().dtype(torch::kByte).device(torch::kCUDA));
     }
@@ -150,7 +150,7 @@ public:
                                 dst_offset + num_bytes <= src_offset) and
                                "Self-copy source and destination must not partially overlap");
             layout::SendRecvEntry entry{
-                context->rank_idx, dst_rank_idx, math::advance_ptr(context->buffer, src_offset), dst_offset, num_bytes};
+                context->rank_idx, dst_rank_idx, math::advance_ptr(layout::get_bucket_storage_ptr(context->buffer), src_offset), dst_offset, num_bytes};
             // Separate pure RDMA sends from NVLink sends
             if (use_rdma_send_recv(*context) or
                 (dst_rank_idx / context->num_nvl_ranks != context->rdma_rank_idx and
@@ -253,7 +253,7 @@ public:
                 EP_HOST_ASSERT(dst_begin % alignof(longlong4_t) == 0);
                 EP_HOST_ASSERT(dst_begin + dst.nbytes() <= src_begin or dst_begin >= src_end);
                 (*dst_buckets)[bucket_idx] = {
-                    .offset = math::ptr_diff(dst.data_ptr(), context->buffer),
+                    .offset = math::ptr_diff(dst.data_ptr(), layout::get_bucket_storage_ptr(context->buffer)),
                     .num_bytes = static_cast<int64_t>(dst.nbytes()),
                 };
             }
@@ -271,8 +271,10 @@ public:
         const auto comm_stream = comm::get_comm_stream();
         comm::stream_wait(comm_stream, compute_stream);
         launch_reduce_scatter(
-            context->dev_comm, context->window,
-            context->workspace, context->buffer, context->buffer_multimem,
+            context->dev_comm, context->data_window, context->signal_window,
+            context->workspace,
+            layout::get_bucket_storage_ptr(context->buffer),
+            layout::get_bucket_storage_ptr(context->buffer_multimem),
             num_buckets, buckets, dst_buckets,
             context->num_rdma_ranks, context->num_nvl_ranks,
             num_sms, context->num_allocated_qps, context->num_gpu_timeout_cycles,
@@ -392,7 +394,7 @@ public:
                 // External sources must be decoded against the selected context's buffer
                 const auto src_in_buffer = src_offset >= 0 and src_offset + num_shard_bytes <= num_storage_bytes;
                 (*src_buckets)[bucket_idx] = {
-                    .offset = src_in_buffer ? src_offset : math::ptr_diff(src.data_ptr(), context->buffer),
+                    .offset = src_in_buffer ? src_offset : math::ptr_diff(src.data_ptr(), layout::get_bucket_storage_ptr(context->buffer)),
                     .num_bytes = num_shard_bytes,
                 };
             }
@@ -469,7 +471,7 @@ public:
 
             // External sources on pure NVLink must be decoded against the selected context's buffer
             src_buckets[bucket_idx] = {
-                .offset = src_in_buffer ? src_offset : math::ptr_diff(src.data_ptr(), context->buffer),
+                .offset = src_in_buffer ? src_offset : math::ptr_diff(src.data_ptr(), layout::get_bucket_storage_ptr(context->buffer)),
                 .num_bytes = num_bytes,
             };
             dst_buckets[bucket_idx] = {

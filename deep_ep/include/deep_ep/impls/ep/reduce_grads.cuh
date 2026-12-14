@@ -23,7 +23,7 @@ template <int kNumSMs,
           int64_t kNumTimeoutCycles>
 __global__ void __launch_bounds__(kNumWarps * 32, 1)
 lb_reduce_grads(const int* redundancy_mapping,
-                const ncclDevComm_t nccl_dev_comm, const ncclWindow_t nccl_window,
+                const ncclDevComm_t nccl_dev_comm, const ncclWindow_t data_window, const ncclWindow_t signal_window,
                 void* workspace,
                 const __grid_constant__ layout::EPWeight weight) {
     // Indices
@@ -42,7 +42,7 @@ lb_reduce_grads(const int* redundancy_mapping,
     auto* mbarrier = math::advance_ptr<ptx::mbarrier>(tma_buffers, kNumWarps * kNumChunkBytes) + warp_idx;
 
     // Communication
-    const auto gin = comm::NCCLGin(nccl_dev_comm, nccl_window, 0);
+    const auto gin = comm::NCCLGin(nccl_dev_comm, data_window, signal_window, 0);
     const auto workspace_layout = layout::EPWorkspaceLayout(workspace, 1, kNumRanks, kNumRanks * kNumLocalExperts);
 
     // Build tasks

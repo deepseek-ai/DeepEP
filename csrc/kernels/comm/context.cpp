@@ -94,7 +94,7 @@ Context::Context(const int64_t& nccl_comm, const symmetric::shared_comm_t& share
     EP_HOST_ASSERT(num_ranks > 0 and num_ranks <= kNumMaxRanks);
     EP_HOST_ASSERT(num_allocated_qps > 0 and num_allocated_qps <= kNumMaxQPs);
     EP_HOST_ASSERT(num_workspace_bytes > 0 and num_workspace_bytes % kNumAllocationAlignmentBytes == 0);
-    EP_HOST_ASSERT(num_gpu_buffer_bytes >= 0 and num_gpu_buffer_bytes % kNumAllocationAlignmentBytes == 0);
+    EP_HOST_ASSERT(num_gpu_buffer_bytes > 0 and num_gpu_buffer_bytes % kNumAllocationAlignmentBytes == 0);
     EP_HOST_ASSERT(num_rdma_storage_bytes >= 0 and num_rdma_storage_bytes % kNumAllocationAlignmentBytes == 0);
 
     num_gpu_timeout_cycles = static_cast<int64_t>(num_gpu_timeout_secs) * jit->device.get_clock_rate();
@@ -187,29 +187,31 @@ Context::Context(const int64_t& nccl_comm, const symmetric::shared_comm_t& share
     is_scaleup_nvlink = num_scaleup_ranks == num_nvl_ranks;
 
     if (main_context == nullptr) {
-        symmetric_memory = symmetric::alloc(
-            num_workspace_bytes + num_gpu_buffer_bytes, num_rdma_storage_bytes,
+        signal_memory = symmetric::alloc(num_workspace_bytes, 0, false);
+        data_memory = symmetric::alloc(
+            num_gpu_buffer_bytes, num_rdma_storage_bytes,
             use_cpu_rdma_storage,
             allow_hybrid_mode, gin_min_stride, rank_idx / gin_min_stride,
             shared_comm);
     } else {
-        symmetric_memory = main_context->symmetric_memory;
+        signal_memory = main_context->signal_memory;
+        data_memory = main_context->data_memory;
     }
 
-    // Create window
+    // Register the strict-ordering signal window and relaxed-ordering data window
     // NOTES: `ncclCommWindowRegister` is collective: it internally calls bootstrapBarrier
     // across all ranks, so no explicit barrier is needed after this call.
-    raw_window_ptr = this->symmetric_memory->ptr;
-    NCCL_CHECK(ncclCommWindowRegister(comm, raw_window_ptr, symmetric_memory->num_sym_bytes, &window, NCCL_WIN_STRICT_ORDERING));
-    NCCL_CHECK(ncclGetLsaDevicePointer(window, 0, nvl_rank_idx, &workspace));
-    buffer = math::advance_ptr(workspace, num_workspace_bytes);
+    NCCL_CHECK(ncclCommWindowRegister(comm, signal_memory->ptr, signal_memory->num_sym_bytes, &signal_window, NCCL_WIN_STRICT_ORDERING));
+    NCCL_CHECK(ncclCommWindowRegister(comm, data_memory->ptr, data_memory->num_sym_bytes, &data_window, NCCL_WIN_DEFAULT));
+    NCCL_CHECK(ncclGetLsaDevicePointer(signal_window, 0, nvl_rank_idx, &workspace));
+    NCCL_CHECK(ncclGetLsaDevicePointer(data_window, 0, nvl_rank_idx, &buffer));
     if (enable_lsa_multimem)
-        NCCL_CHECK(ncclGetLsaMultimemDevicePointer(window, num_workspace_bytes, &buffer_multimem));
+        NCCL_CHECK(ncclGetLsaMultimemDevicePointer(data_window, 0, &buffer_multimem));
     if (main_context == nullptr)
         CUDA_RUNTIME_CHECK(cudaMemset(workspace, 0, num_workspace_bytes));
 
     if (num_rdma_storage_bytes > 0) {
-        auto* storage_base_ptr = math::advance_ptr(symmetric_memory->ptr, symmetric_memory->num_sym_bytes);
+        auto* storage_base_ptr = math::advance_ptr(data_memory->ptr, data_memory->num_sym_bytes);
         local_rdma_storage_ptr = math::advance_ptr(storage_base_ptr, (rank_idx % gin_min_stride) * num_rdma_storage_bytes);
 
         rdma_storage_windows.resize(gin_min_stride, nullptr);
@@ -230,8 +232,15 @@ Context::Context(const int64_t& nccl_comm, const symmetric::shared_comm_t& share
 void* Context::get_sym_ptr(void* ptr, const int& dst_nvl_rank_idx) const {
     EP_HOST_ASSERT(dst_nvl_rank_idx >= 0 and dst_nvl_rank_idx < num_nvl_ranks);
     void* dst_ptr = nullptr;
-    const auto offset = static_cast<uint8_t*>(ptr) - static_cast<uint8_t*>(workspace);
-    NCCL_CHECK(ncclGetLsaDevicePointer(window, offset, dst_nvl_rank_idx, &dst_ptr));
+    const auto addr = reinterpret_cast<uintptr_t>(ptr);
+    const auto workspace_addr = reinterpret_cast<uintptr_t>(workspace);
+    if (addr >= workspace_addr and addr < workspace_addr + static_cast<uintptr_t>(num_workspace_bytes)) {
+        NCCL_CHECK(ncclGetLsaDevicePointer(signal_window, addr - workspace_addr, dst_nvl_rank_idx, &dst_ptr));
+        return dst_ptr;
+    }
+    const auto buffer_addr = reinterpret_cast<uintptr_t>(buffer);
+    EP_HOST_ASSERT(addr >= buffer_addr and addr < buffer_addr + static_cast<uintptr_t>(num_gpu_buffer_bytes));
+    NCCL_CHECK(ncclGetLsaDevicePointer(data_window, addr - buffer_addr, dst_nvl_rank_idx, &dst_ptr));
     return dst_ptr;
 }
 
@@ -251,26 +260,24 @@ void Context::resize(const int64_t& num_gpu_buffer_bytes,
                      const std::vector<int64_t>& old_buffer_bytes,
                      const std::vector<int64_t>& new_buffer_bytes) {
     EP_HOST_ASSERT(not finalized);
-    EP_HOST_ASSERT(num_gpu_buffer_bytes >= 0 and num_gpu_buffer_bytes % kNumAllocationAlignmentBytes == 0);
+    EP_HOST_ASSERT(num_gpu_buffer_bytes > 0 and num_gpu_buffer_bytes % kNumAllocationAlignmentBytes == 0);
     EP_HOST_ASSERT(this->num_rdma_storage_bytes == 0 and num_rdma_storage_bytes == 0 and "Resizing RDMA storage is not supported");
     EP_HOST_ASSERT(old_buffer_bytes.size() == new_buffer_bytes.size());
-    EP_HOST_ASSERT(symmetric_memory.use_count() == 1 and "Resizing shared symmetric memory is not supported");
+    EP_HOST_ASSERT(data_memory.use_count() == 1 and "Resizing shared symmetric memory is not supported");
 
-    auto new_symmetric_memory = symmetric::alloc(
-        num_workspace_bytes + num_gpu_buffer_bytes, num_rdma_storage_bytes,
+    auto new_data_memory = symmetric::alloc(
+        num_gpu_buffer_bytes, num_rdma_storage_bytes,
         use_cpu_rdma_storage,
         allow_hybrid_mode, gin_min_stride, rank_idx / gin_min_stride,
         symmetric::shared_comm_t{});
 
-    // Copy old buffer contents to new buffer
-    int64_t old_offset = num_workspace_bytes, new_offset = num_workspace_bytes;
-    CUDA_RUNTIME_CHECK(cudaMemcpy(new_symmetric_memory->ptr, symmetric_memory->ptr,
-                                  num_workspace_bytes, cudaMemcpyDeviceToDevice));
+    // Copy old buffer contents to new buffer (signal workspace stays in its own allocation)
+    int64_t old_offset = 0, new_offset = 0;
     for (size_t i = 0; i < old_buffer_bytes.size(); ++ i) {
         if (old_buffer_bytes[i] > 0 and new_buffer_bytes[i] > 0) {
             CUDA_RUNTIME_CHECK(cudaMemcpy(
-                math::advance_ptr(new_symmetric_memory->ptr, new_offset),
-                math::advance_ptr(symmetric_memory->ptr, old_offset),
+                math::advance_ptr(new_data_memory->ptr, new_offset),
+                math::advance_ptr(data_memory->ptr, old_offset),
                 std::min(old_buffer_bytes[i], new_buffer_bytes[i]), cudaMemcpyDeviceToDevice));
         }
         old_offset += old_buffer_bytes[i];
@@ -279,26 +286,23 @@ void Context::resize(const int64_t& num_gpu_buffer_bytes,
 
     CUDA_RUNTIME_CHECK(cudaDeviceSynchronize());
 
-    // Register new window and deregister old window
-    ncclWindow_t new_window;
-    void* new_raw_window_ptr = new_symmetric_memory->ptr;
-    void* new_workspace = nullptr;
+    // Register new data window and deregister old window
+    ncclWindow_t new_data_window;
+    void* new_buffer = nullptr;
     NCCL_CHECK(ncclCommWindowRegister(
-        comm, new_raw_window_ptr, new_symmetric_memory->num_sym_bytes,
-        &new_window, NCCL_WIN_STRICT_ORDERING));
-    NCCL_CHECK(ncclGetLsaDevicePointer(new_window, 0, nvl_rank_idx, &new_workspace));
+        comm, new_data_memory->ptr, new_data_memory->num_sym_bytes,
+        &new_data_window, NCCL_WIN_DEFAULT));
+    NCCL_CHECK(ncclGetLsaDevicePointer(new_data_window, 0, nvl_rank_idx, &new_buffer));
     void* new_buffer_multimem = nullptr;
     if (buffer_multimem != nullptr)
-        NCCL_CHECK(ncclGetLsaMultimemDevicePointer(new_window, num_workspace_bytes, &new_buffer_multimem));
+        NCCL_CHECK(ncclGetLsaMultimemDevicePointer(new_data_window, 0, &new_buffer_multimem));
 
-    NCCL_CHECK(ncclCommWindowDeregister(comm, window));
+    NCCL_CHECK(ncclCommWindowDeregister(comm, data_window));
     this->num_gpu_buffer_bytes = num_gpu_buffer_bytes;
     this->num_rdma_storage_bytes = num_rdma_storage_bytes;
-    symmetric_memory = new_symmetric_memory;
-    window = new_window;
-    raw_window_ptr = new_raw_window_ptr;
-    workspace = new_workspace;
-    buffer = math::advance_ptr(new_workspace, num_workspace_bytes);
+    data_memory = new_data_memory;
+    data_window = new_data_window;
+    buffer = new_buffer;
     buffer_multimem = new_buffer_multimem;
 }
 
@@ -313,9 +317,11 @@ void Context::finalize() {
     rdma_storage_windows.clear();
     local_rdma_storage_ptr = nullptr;
 
-    // Deregister window
-    NCCL_CHECK(ncclCommWindowDeregister(comm, window));
-    symmetric_memory.reset();
+    // Deregister windows
+    NCCL_CHECK(ncclCommWindowDeregister(comm, data_window));
+    data_memory.reset();
+    NCCL_CHECK(ncclCommWindowDeregister(comm, signal_window));
+    signal_memory.reset();
 
     // Barrier can no longer be used
     barrier_signals = nullptr;

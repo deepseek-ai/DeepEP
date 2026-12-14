@@ -29,8 +29,8 @@ std::tuple<int, int> get_logical_domain_size(const int64_t& nccl_comm, const boo
 std::tuple<int, int> get_gin_min_stride(const int64_t& nccl_comm);
 
 class Context {
-    void* raw_window_ptr;
-    std::shared_ptr<symmetric::SymmetricMemory> symmetric_memory;
+    std::shared_ptr<symmetric::SymmetricMemory> signal_memory;
+    std::shared_ptr<symmetric::SymmetricMemory> data_memory;
     bool finalized = false;
 
 public:
@@ -44,7 +44,8 @@ public:
 
     ncclComm_t comm;
     deep_jit::NoRefPtr dev_comm;
-    ncclWindow_t window;
+    ncclWindow_t data_window;
+    ncclWindow_t signal_window;
 
     int num_allocated_qps;
     int num_cpu_timeout_secs;

@@ -28,6 +28,7 @@ static void launch_ring_send_recv(
     const int& context_idx,
     bool& flush_stores,
     const at::cuda::CUDAStream& stream) {
+    auto* const storage = layout::get_bucket_storage_ptr(context.buffer);
     EP_HOST_ASSERT(num_buckets > 0 and num_buckets <= comm::kNumMaxBuckets);
     EP_HOST_ASSERT(context.num_ranks > 1);
     EP_HOST_ASSERT(cyclic ? (shift % context.num_ranks != 0) :
@@ -45,11 +46,11 @@ static void launch_ring_send_recv(
         dst_ptrs.reserve(num_buckets);
         src_ptrs.reserve(num_buckets);
         sizes.reserve(num_buckets);
-        void* const peer_buffer = context.get_sym_ptr(context.buffer, peer_nvl_rank_idx);
+        void* const peer_buffer = context.get_sym_ptr(storage, peer_nvl_rank_idx);
         for (int bucket_idx = 0; bucket_idx < num_buckets; ++ bucket_idx) {
             const auto& [src_offset, num_bytes] = src_buckets[bucket_idx];
             const auto dst_offset = dst_buckets[bucket_idx].offset;
-            src_ptrs.push_back(math::advance_ptr(context.buffer, src_offset));
+            src_ptrs.push_back(math::advance_ptr(storage, src_offset));
             dst_ptrs.push_back(math::advance_ptr(peer_buffer, dst_offset));
             sizes.push_back(num_bytes);
         }
@@ -118,8 +119,8 @@ static void __instantiate_kernel() {{
             .block_dim = dim3(kNumThreads, 1, 1),
             .cooperative = true,
         },
-        context.dev_comm, context.window,
-        context.workspace, context.buffer,
+        context.dev_comm, context.data_window, context.signal_window,
+        context.workspace, storage,
         num_buckets, do_forward ? num_chunks : 0, num_chunk_bytes,
         context.rdma_rank_idx, context.nvl_rank_idx,
         send_rdma ? dst_rdma_rank_idx : -1,
@@ -137,7 +138,7 @@ static void __instantiate_kernel() {{
     if (do_forward) {
         auto& workspace = *static_cast<layout::BucketWorkspace*>(context.workspace);
         auto& signals = workspace.signals[context_idx].ring_send_recv;
-        void* const fwd_peer_buffer = context.get_sym_ptr(context.buffer, fwd_dst_nvl_rank_idx);
+        void* const fwd_peer_buffer = context.get_sym_ptr(storage, fwd_dst_nvl_rank_idx);
         std::vector<uint64_t*> wait_signals(num_qps);
         std::vector<void*> dst_ptrs(1), src_ptrs(1);
         std::vector<size_t> sizes(1);
@@ -152,7 +153,7 @@ static void __instantiate_kernel() {{
 
                 const auto num_bytes = static_cast<size_t>(
                     std::min<int64_t>(num_bucket_bytes - chunk_offset, num_chunk_bytes));
-                src_ptrs[0] = workspace.chunk_storage.data + stage_offset + chunk_offset;
+                src_ptrs[0] = layout::get_bucket_chunk_storage(storage).data + stage_offset + chunk_offset;
                 dst_ptrs[0] = math::advance_ptr(fwd_peer_buffer, dst_offset + chunk_offset);
                 sizes[0] = num_bytes;
                 driver::copy_engine_push(stream, dst_ptrs, src_ptrs, sizes);

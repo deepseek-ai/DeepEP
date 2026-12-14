@@ -98,7 +98,7 @@ __forceinline__ __device__ void nvlink_barrier_wo_local_sync(
     const auto signal_ptr = signals.get_nvl_barrier_signal_ptr(phase);
 
     for (int i = thread_idx; i < kNumRanks; i += kNumThreads) {
-        const auto dst_ptr = gin.get_sym_ptr<ncclTeamTagLsa>(signal_ptr, i);
+        const auto dst_ptr = gin.get_signal_ptr<ncclTeamTagLsa>(signal_ptr, i);
         ptx::red_add_rel_sys(dst_ptr, sign ? -1 : 1);
     }
     __syncthreads();
@@ -157,7 +157,7 @@ __forceinline__ __device__ void gin_barrier_wo_local_sync(
 
     if (sm_idx == 0) {
         // Use QP 0 to do barrier: signal slot `rank_idx` on every rank, then wait for every rank's slot
-        const NCCLGin barrier_gin(nccl_dev_comm, gin.nccl_window, 0, NCCL_GIN_RESOURCE_SHARING_CTA);
+        const NCCLGin barrier_gin(nccl_dev_comm, nullptr, nullptr, 0, NCCL_GIN_RESOURCE_SHARING_CTA);
         for (int i = thread_idx; i < kNumRanks; i += kNumThreads)
             barrier_gin.signal<team_t>(i, ncclGin_SignalInc{static_cast<ncclGinSignal_t>(rank_idx)});
         for (int i = thread_idx; i < kNumRanks; i += kNumThreads)

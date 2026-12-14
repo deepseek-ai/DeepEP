@@ -17,22 +17,20 @@ struct NCCLGin {
 #define TEAM_WORLD_RAIL() ((std::is_same_v<team_t, ncclTeamTagWorld>) ? team_world : team_rail)
 
     const ncclDevComm_t& nccl_dev_comm;
-    const ncclWindow_t& nccl_window;
+    ncclWindow_t data_window;
+    ncclWindow_t signal_window;
     ncclGin gin;
     ncclTeam team_world, team_lsa, team_rail;
-    uint64_t lsa_base_ptr;
 
     // TODO(NCCL): QP index should just be a hint or the users maintain the mapping?
     __device__ __forceinline__
-    NCCLGin(const ncclDevComm_t& nccl_dev_comm, const ncclWindow_t& nccl_window,
+    NCCLGin(const ncclDevComm_t& nccl_dev_comm,
+            const ncclWindow_t& data_window, const ncclWindow_t& signal_window,
             const int& qp_idx = 0,
             const ncclGinResourceSharingMode& resource_sharing_mode = NCCL_GIN_RESOURCE_SHARING_GPU):
-        nccl_dev_comm(nccl_dev_comm), nccl_window(nccl_window),
+        nccl_dev_comm(nccl_dev_comm), data_window(data_window), signal_window(signal_window),
         gin(ncclGin(nccl_dev_comm, qp_idx, resource_sharing_mode)),
-        team_world(ncclTeamWorld(nccl_dev_comm)), team_lsa(ncclTeamLsa(nccl_dev_comm)), team_rail(ncclTeamRail(nccl_dev_comm)) {
-        // TODO: what if we only have 1 NVLink rank
-        lsa_base_ptr = reinterpret_cast<uint64_t>(ncclGetLsaPointer(nccl_window, 0, team_lsa.rank));
-    }
+        team_world(ncclTeamWorld(nccl_dev_comm)), team_lsa(ncclTeamLsa(nccl_dev_comm)), team_rail(ncclTeamRail(nccl_dev_comm)) {}
 
     template <typename team_t>
     __device__ __forceinline__ bool is_nvlink_accessible(const int& dst_rank_idx) const {
@@ -53,17 +51,41 @@ struct NCCLGin {
         })
     }
 
-    // ReSharper disable once CppNotAllPathsReturnValue
+    // Compute the local LSA base on demand instead of caching both window bases to avoid register spills in register-tight kernels.
+    __device__ __forceinline__
+    uint64_t get_window_lsa_base_ptr(const ncclWindow_t& win) const {
+        return reinterpret_cast<uint64_t>(ncclGetLsaPointer(win, 0, team_lsa.rank));
+    }
+
     template <typename dtype_t = void*>
     __device__ __forceinline__
-    uint64_t get_sym_offset(dtype_t* ptr) const {
-        return reinterpret_cast<uint64_t>(ptr) - lsa_base_ptr;
+    uint64_t get_data_offset(dtype_t* ptr) const {
+        return reinterpret_cast<uint64_t>(ptr) - get_window_lsa_base_ptr(data_window);
+    }
+
+    template <typename dtype_t = void*>
+    __device__ __forceinline__
+    uint64_t get_signal_offset(dtype_t* ptr) const {
+        return reinterpret_cast<uint64_t>(ptr) - get_window_lsa_base_ptr(signal_window);
+    }
+
+    template <typename dtype_t>
+    __device__ __forceinline__
+    ncclGin_StrongVASignalAdd make_strong_signal_add(dtype_t* ptr, const uint64_t& value) const {
+        return ncclGin_StrongVASignalAdd{signal_window, get_signal_offset(ptr), value};
+    }
+
+    template <typename dtype_t>
+    __device__ __forceinline__
+    ncclGin_WeakVASignalInc make_weak_signal_inc(dtype_t* ptr) const {
+        return ncclGin_WeakVASignalInc{signal_window, get_signal_offset(ptr)};
     }
 
     // ReSharper disable once CppNotAllPathsReturnValue
     template <typename team_t, typename dtype_t = void*>
     __device__ __forceinline__
-    dtype_t* get_sym_ptr(dtype_t* ptr, const int& dst_rank_idx) const {
+    dtype_t* get_window_ptr(const ncclWindow_t& win, const uint64_t& base_ptr,
+                            dtype_t* ptr, const int& dst_rank_idx) const {
         IS_TEAM_RAIL({
             return team_rail.rank == dst_rank_idx ? ptr : nullptr;
         })
@@ -86,9 +108,21 @@ struct NCCLGin {
 
             // Get base ptr
             const auto dst_ptr = ncclGetLsaPointer(
-                nccl_window, get_sym_offset(ptr), dst_nvl_rank_idx);
+                win, reinterpret_cast<uint64_t>(ptr) - base_ptr, dst_nvl_rank_idx);
             return static_cast<dtype_t*>(dst_ptr);
         });
+    }
+
+    template <typename team_t, typename dtype_t = void*>
+    __device__ __forceinline__
+    dtype_t* get_data_ptr(dtype_t* ptr, const int& dst_rank_idx) const {
+        return get_window_ptr<team_t>(data_window, get_window_lsa_base_ptr(data_window), ptr, dst_rank_idx);
+    }
+
+    template <typename team_t, typename dtype_t = void*>
+    __device__ __forceinline__
+    dtype_t* get_signal_ptr(dtype_t* ptr, const int& dst_rank_idx) const {
+        return get_window_ptr<team_t>(signal_window, get_window_lsa_base_ptr(signal_window), ptr, dst_rank_idx);
     }
 
     // NOTES: take care of this function when `team_t` is not LSA
@@ -97,7 +131,7 @@ struct NCCLGin {
     __device__ __forceinline__
     void red_add_rel(dtype_t* sym_ptr, const dtype_t& value, const int& dst_rank_idx,
                      const int& extra_options = 0) const {
-        const auto dst_ptr = get_sym_ptr<team_t>(sym_ptr, dst_rank_idx);
+        const auto dst_ptr = get_signal_ptr<team_t>(sym_ptr, dst_rank_idx);
         // Use symmetric pointers as much as possible, RDMA otherwise
         if (dst_ptr != nullptr) {
             if (std::is_same_v<team_t, ncclTeamTagRail> or dst_ptr == sym_ptr) {
@@ -110,7 +144,7 @@ struct NCCLGin {
             EP_DEVICE_ASSERT((std::is_same_v<dtype_t, int64_t>) or (std::is_same_v<dtype_t, uint64_t>));
             // TODO(NCCL): support all dtypes
             gin.signal(TEAM_WORLD_RAIL(), dst_rank_idx,
-                       ncclGin_VASignalAdd(nccl_window, reinterpret_cast<int64_t>(sym_ptr) - lsa_base_ptr, static_cast<uint64_t>(value)),
+                       ncclGin_VASignalAdd(signal_window, get_signal_offset(sym_ptr), static_cast<uint64_t>(value)),
                        ncclCoopThread(),
                        ncclGin_None(),
                        cuda::thread_scope_thread,
@@ -201,12 +235,12 @@ struct NCCLGin {
     template <typename team_t,
               typename remote_action_t = ncclGin_None>
     __device__ __forceinline__
-    void put(void* recv_sym_ptr, const ncclWindow_t& send_window, const void* send_window_base_ptr, const void* send_ptr,
-             const int64_t& num_bytes, const int& dst_rank_idx, const int& extra_options = 0,
-             const remote_action_t& remote_action = remote_action_t()) const {
+    void put_data(void* recv_sym_ptr, const ncclWindow_t& send_window, const void* send_window_base_ptr, const void* send_ptr,
+                  const int64_t& num_bytes, const int& dst_rank_idx, const int& extra_options = 0,
+                  const remote_action_t& remote_action = remote_action_t()) const {
         IS_TEAM_WORLD_RAIL({
             gin.put(TEAM_WORLD_RAIL(), dst_rank_idx,
-                    nccl_window, reinterpret_cast<int64_t>(recv_sym_ptr) - lsa_base_ptr,
+                    data_window, get_data_offset(recv_sym_ptr),
                     send_window, reinterpret_cast<int64_t>(send_ptr) - reinterpret_cast<int64_t>(send_window_base_ptr),
                     num_bytes, remote_action, ncclGin_None(), ncclCoopThread(), ncclGin_None(),
                     cuda::thread_scope_thread, cuda::thread_scope_device, ncclGinOptFlagsDefault | extra_options);
@@ -216,26 +250,41 @@ struct NCCLGin {
     template <typename team_t,
               typename remote_action_t = ncclGin_None>
     __device__ __forceinline__
-    void put(void* recv_sym_ptr, void* send_sym_ptr, const int64_t& num_bytes, const int& dst_rank_idx,
-             const int& extra_options = 0,
-             const remote_action_t& remote_action = remote_action_t()) const {
+    void put_data(void* recv_sym_ptr, void* send_sym_ptr, const int64_t& num_bytes, const int& dst_rank_idx,
+                  const int& extra_options = 0,
+                  const remote_action_t& remote_action = remote_action_t()) const {
         // NOTES: local or NVLink put will also go through NIC via this API
-        put<team_t>(recv_sym_ptr, nccl_window, reinterpret_cast<void*>(lsa_base_ptr), send_sym_ptr,
-                    num_bytes, dst_rank_idx, extra_options, remote_action);
+        put_data<team_t>(recv_sym_ptr, data_window, reinterpret_cast<void*>(get_window_lsa_base_ptr(data_window)), send_sym_ptr,
+                         num_bytes, dst_rank_idx, extra_options, remote_action);
+    }
+
+    template <typename team_t,
+              typename remote_action_t = ncclGin_None>
+    __device__ __forceinline__
+    void put_signal(void* recv_sym_ptr, void* send_sym_ptr, const int64_t& num_bytes, const int& dst_rank_idx,
+                    const int& extra_options = 0,
+                    const remote_action_t& remote_action = remote_action_t()) const {
+        IS_TEAM_WORLD_RAIL({
+            gin.put(TEAM_WORLD_RAIL(), dst_rank_idx,
+                    signal_window, get_signal_offset(recv_sym_ptr),
+                    signal_window, get_signal_offset(send_sym_ptr),
+                    num_bytes, remote_action, ncclGin_None(), ncclCoopThread(), ncclGin_None(),
+                    cuda::thread_scope_thread, cuda::thread_scope_device, ncclGinOptFlagsDefault | extra_options);
+        });
     }
 
     template <typename team_t, typename dtype_t>
     __device__ __forceinline__
     void put_value(dtype_t* sym_ptr, const dtype_t& value, const int& dst_rank_idx,
                    const int& extra_options = 0) const {
-        const auto dst_ptr = get_sym_ptr<team_t>(sym_ptr, dst_rank_idx);
+        const auto dst_ptr = get_signal_ptr<team_t>(sym_ptr, dst_rank_idx);
         if (dst_ptr != nullptr) {
             ptx::st_relaxed_sys(dst_ptr, value);
         } else {
             EP_DEVICE_ASSERT((not std::is_same_v<team_t, ncclTeamTagLsa>));
             gin.putValue(TEAM_WORLD_RAIL(),
                          dst_rank_idx,
-                         nccl_window, reinterpret_cast<int64_t>(sym_ptr) - lsa_base_ptr,
+                         signal_window, get_signal_offset(sym_ptr),
                          value,
                          ncclGin_None(),
                          ncclCoopThread(),

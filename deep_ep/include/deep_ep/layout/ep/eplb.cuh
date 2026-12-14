@@ -135,7 +135,7 @@ struct EPWeightIterator {
         const int64_t chunk_offset = static_cast<int64_t>(chunk_idx / num_tasks) * kNumBytesPerChunk;
         num_chunk_bytes = static_cast<int>(min(static_cast<int64_t>(kNumBytesPerChunk), num_bytes_per_expert - chunk_offset));
         src_ptr = math::advance_ptr(expert_weights, local_expert_idx * num_bytes_per_expert + chunk_offset);
-        dst_ptr = gin.get_sym_ptr<ncclTeamTagLsa>(math::advance_ptr(redundant_expert_weights,
+        dst_ptr = gin.get_data_ptr<ncclTeamTagLsa>(math::advance_ptr(redundant_expert_weights,
             redundant_expert_idx * num_bytes_per_expert + chunk_offset), dst_nvl_rank_idx);
         return true;
     }

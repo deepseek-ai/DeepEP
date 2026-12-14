@@ -43,7 +43,7 @@ hybrid_dispatch_impl(
     const int num_tokens,
     const int sf_token_stride, const int sf_hidden_stride,
     // TODO(NCCL): so many params, plans to optimize?
-    const ncclDevComm_t nccl_dev_comm, const ncclWindow_t nccl_window,
+    const ncclDevComm_t nccl_dev_comm, const ncclWindow_t data_window, const ncclWindow_t signal_window,
     void* buffer,
     void* workspace, void* mapped_host_workspace,
     const int scaleout_rank_idx, const int scaleup_rank_idx) {
@@ -76,7 +76,7 @@ hybrid_dispatch_impl(
     // Each warp is a channel
     const auto [qp_idx, sharing_mode] = comm::get_qp_mode<kNumSMs, kNumQPs, kNumChannelsPerSM, (kNumNotifyWarps > 0)>(
         sm_idx, (warp_idx - kNumNotifyWarps) % kNumChannelsPerSM, warp_idx < kNumNotifyWarps);
-    const auto gin = comm::NCCLGin(nccl_dev_comm, nccl_window, qp_idx, sharing_mode);
+    const auto gin = comm::NCCLGin(nccl_dev_comm, data_window, signal_window, qp_idx, sharing_mode);
 
     // Global parallel barriers for scale-out subteam and scale-up subteam
     comm::gpu_barrier<true, kNumScaleoutRanks, kNumScaleupRanks,
@@ -176,12 +176,12 @@ hybrid_dispatch_impl(
                              "kNumScaleoutRanks must be less than kNumNotifyThreads");
             if (thread_idx < kNumScaleoutRanks) {
                 const auto dst_scaleout_rank_idx = thread_idx;
-                gin.put<ncclTeamTagRail>(
+                gin.put_signal<ncclTeamTagRail>(
                     workspace_layout.get_scaleout_rank_count_ptr<false>(scaleout_rank_idx),
                     workspace_layout.get_scaleout_rank_count_ptr<true>(dst_scaleout_rank_idx),
                     kNumScaleupRanks * sizeof(int), dst_scaleout_rank_idx,
                     ncclGinOptFlagsAggregateRequests);
-                gin.put<ncclTeamTagRail>(
+                gin.put_signal<ncclTeamTagRail>(
                     workspace_layout.get_scaleout_expert_count_ptr<false>(scaleout_rank_idx),
                     workspace_layout.get_scaleout_expert_count_ptr<true>(dst_scaleout_rank_idx),
                     kNumExpertsPerScaleout * sizeof(int), dst_scaleout_rank_idx);
@@ -443,7 +443,7 @@ hybrid_dispatch_impl(
 
             // Issue IBGDA requests
             if (stored_dst_slot_idx >= 0 and stored_dst_scaleout_rank_idx != scaleout_rank_idx) {
-                gin.put<ncclTeamTagRail>(
+                gin.put_data<ncclTeamTagRail>(
                         scaleout_recv_buffer.get_token_buffer(stored_dst_slot_idx).get_base_ptr(),
                         scaleout_send_buffer.get_token_buffer(token_idx).get_base_ptr(),
                         tma_buffer.get_num_bytes<false>(),
@@ -588,7 +588,7 @@ hybrid_dispatch_impl(
 
                 // Issue TMAs
                 if (stored_dst_slot_idx >= 0) {
-                    const auto dst_ptr = gin.get_sym_ptr<ncclTeamTagLsa>(
+                    const auto dst_ptr = gin.get_data_ptr<ncclTeamTagLsa>(
                         scaleup_buffer.get_token_buffer(stored_dst_slot_idx).get_base_ptr(),
                         stored_dst_scaleup_rank_idx);
                     ptx::tma_store_1d(dst_ptr, tma_buffer.get_base_ptr(), tma_buffer.get_num_bytes<false>());
@@ -642,7 +642,7 @@ hybrid_dispatch_impl(
             for (int i = 0; i < kNumScaleupRanksPerLane; ++ i) {
                 if (const auto j = i * 32 + lane_idx; i < (kNumScaleupRanksPerLane - 1) or j < kNumScaleupRanks) {
                     ptx::st_relaxed_sys(
-                        gin.get_sym_ptr<ncclTeamTagLsa>(tail_ptr, j),
+                        gin.get_signal_ptr<ncclTeamTagLsa>(tail_ptr, j),
                         transform_linked_list_idx(stored_scaleup_send_counters[i]));
                 }
             }

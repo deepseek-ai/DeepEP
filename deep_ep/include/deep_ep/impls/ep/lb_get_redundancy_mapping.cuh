@@ -98,7 +98,7 @@ __device__ __forceinline__ void lb_count_prefix_and_publish(const comm::NCCLGin&
                 local_num_tokens_per_expert[dst_expert_idx] = num_dst_tokens;
             for (int peer_nvl_idx = warp_idx; peer_nvl_idx < kNumNVLRanks; peer_nvl_idx += kNumWarps) {
                 if (peer_nvl_idx != nvl_rank_idx) {
-                    auto* peer_num_tokens_per_expert = gin.get_sym_ptr<ncclTeamTagLsa>(local_num_tokens_per_expert, peer_nvl_idx);
+                    auto* peer_num_tokens_per_expert = gin.get_signal_ptr<ncclTeamTagLsa>(local_num_tokens_per_expert, peer_nvl_idx);
                     peer_num_tokens_per_expert[dst_expert_idx] = num_dst_tokens;
                 }
             }
@@ -111,12 +111,12 @@ __device__ __forceinline__ void lb_count_prefix_and_publish(const comm::NCCLGin&
         if (sm_idx == 0) {
             for (int dst_rdma_idx = thread_idx; dst_rdma_idx < kNumRDMARanks; dst_rdma_idx += kNumThreads) {
                 if (dst_rdma_idx != rdma_rank_idx) {
-                    gin.put<ncclTeamTagRail>(
+                    gin.put_signal<ncclTeamTagRail>(
                         local_num_tokens_per_expert, local_num_tokens_per_expert,
                         kNumExperts * sizeof(int), dst_rdma_idx, 0,
                         ncclGin_StrongVASignalInc{
-                            .signalWindow = gin.nccl_window,
-                            .signalOffset = gin.get_sym_offset(rdma_arrival_counter + rdma_rank_idx),
+                            .signalWindow = gin.signal_window,
+                            .signalOffset = gin.get_signal_offset(rdma_arrival_counter + rdma_rank_idx),
                         });
                 }
             }
@@ -154,7 +154,7 @@ __device__ __forceinline__ void lb_count_prefix_and_publish(const comm::NCCLGin&
                 const int src_rdma_idx = remote_idx + (remote_idx >= rdma_rank_idx);
                 const int peer_nvl_idx = peer_idx + (peer_idx >= nvl_rank_idx);
                 int* row_ptr = num_tokens_per_rank_expert + (src_rdma_idx * kNumNVLRanks + nvl_rank_idx) * kNumExperts;
-                int* peer_row_ptr = gin.get_sym_ptr<ncclTeamTagLsa>(row_ptr, peer_nvl_idx);
+                int* peer_row_ptr = gin.get_signal_ptr<ncclTeamTagLsa>(row_ptr, peer_nvl_idx);
                 for (int expert_idx = lane_idx; expert_idx < kNumExperts; expert_idx += 32)
                     peer_row_ptr[expert_idx] = row_ptr[expert_idx];
                 issued_nvl_store = true;
@@ -498,7 +498,7 @@ lb_get_redundancy_mapping(const topk_idx_t* topk_idx, const int num_routes, cons
     const int num_blocks = math::ceil_div(num_routes, kNumThreads);
     EP_DEVICE_ASSERT(num_blocks * kNumExperts <= layout::LBPrepareSignals::kNumMaxPrepareRoutes);
 
-    const auto gin = comm::NCCLGin(nccl_dev_comm, nccl_window, qp_idx, NCCL_GIN_RESOURCE_SHARING_CTA);
+    const auto gin = comm::NCCLGin(nccl_dev_comm, nullptr, nccl_window, qp_idx, NCCL_GIN_RESOURCE_SHARING_CTA);
     auto& signals = static_cast<layout::EPSignals*>(workspace)->lb_prepare_signals;
     const uint64_t rdma_seq = signals.rdma_arrival_counter[rdma_rank_idx];
     const int epoch = static_cast<int>(

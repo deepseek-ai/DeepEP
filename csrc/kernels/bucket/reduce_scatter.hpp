@@ -18,7 +18,7 @@
 namespace deep_ep::bucket {
 
 static void launch_reduce_scatter(
-    const deep_jit::NoRefPtr& nccl_dev_comm, const ncclWindow_t& window,
+    const deep_jit::NoRefPtr& nccl_dev_comm, const ncclWindow_t& data_window, const ncclWindow_t& signal_window,
     void* workspace, void* buffer, void* buffer_multimem,
     const int& num_buckets, const comm::BucketList& buckets,
     const std::optional<comm::BucketList>& dst_buckets_opt,
@@ -80,7 +80,7 @@ static void __instantiate_kernel() {{
                 .cluster_dim = dim3(2 - (num_sms % 2), 1, 1),
                 .cooperative = true,
             },
-            nccl_dev_comm, window,
+            nccl_dev_comm, data_window, signal_window,
             workspace, buffer, buffer_multimem,
             scale, num_buckets,
             buckets, dst_buckets
@@ -115,7 +115,7 @@ static void __instantiate_kernel() {{
                 .cluster_dim = dim3(2 - (num_sms % 2), 1, 1),
                 .cooperative = true,
             },
-            nccl_dev_comm, window,
+            nccl_dev_comm, data_window, signal_window,
             workspace, buffer,
             scale, num_buckets,
             buckets, dst_buckets
@@ -147,7 +147,7 @@ static void __instantiate_kernel() {{
                 .cluster_dim = dim3(2 - (num_sms % 2), 1, 1),
                 .cooperative = true,
             },
-            nccl_dev_comm, window,
+            nccl_dev_comm, data_window, signal_window,
             workspace, buffer,
             scale, num_buckets,
             buckets, dst_buckets
@@ -179,7 +179,7 @@ static void __instantiate_kernel() {{
                 .cluster_dim = dim3(2 - (num_sms % 2), 1, 1),
                 .cooperative = true,
             },
-            nccl_dev_comm, window,
+            nccl_dev_comm, signal_window,
             workspace, buffer, buffer_multimem,
             scale, num_buckets,
             buckets, dst_buckets
