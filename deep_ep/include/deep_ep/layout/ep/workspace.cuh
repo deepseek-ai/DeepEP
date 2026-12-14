@@ -98,12 +98,7 @@ struct EPWorkspaceLayout {
 
     __forceinline__ __device__ __host__ int64_t* get_scaleout_channel_signaled_tail_ptr(
         const int& channel_idx, const int& scaleout_rank_idx) const {
-        // Pack by the runtime rank count instead of the compile-time inner dimension
-        // (`kNumMaxRanks`). The static 2D stride scatters consecutive channels' tail
-        // signals `kNumMaxRanks * sizeof(int64_t)` apart (8 KiB). That stride reaches the
-        // wire as the atomic's remote address, and the responder NIC's sustained atomic
-        // rate collapses as the per-counter stride grows, inflating the forward warp's
-        // tail-wait time. Dense packing keeps the counters close and restores the rate.
+        // Pack densely by runtime rank count; sparse `kNumMaxRanks` strides degrade responder NIC atomic throughput.
         return &signals.scaleout_channel_signaled_tail[0][0] +
                (channel_idx * num_scaleout_ranks + scaleout_rank_idx);
     }
