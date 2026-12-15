@@ -180,7 +180,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
             py::arg("node_rank"),
             py::arg("group_size"),
             py::arg("base_path"),
-            py::arg("load_cached_kernels") = false,
+            py::arg("load_cached_kernels") = true,
             py::arg("use_shared_buffer") = true,
             py::arg("enable_custom_allgather") = true)
         .def_readonly("buffer_generation", &HybridEPBuffer::buffer_generation)

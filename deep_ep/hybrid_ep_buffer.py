@@ -73,7 +73,7 @@ class HybridEPBuffer:
         num_blocks_permute: int = None,
         num_blocks_unpermute: int = None,
         # Experimental features
-        load_cached_kernels: bool = False,  
+        load_cached_kernels: bool = True,  
         use_shared_buffer: bool = True,
         enable_custom_allgather: bool = False,
         # Deprecated parameters
@@ -139,7 +139,8 @@ class HybridEPBuffer:
         '''
         Clean the cached kernel files.
         '''
-        jit_cache_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "build", "jit")
+        cache_dir = os.getenv("HYBRID_EP_CACHE_DIR") or os.path.expanduser("~") or "/tmp"
+        jit_cache_path = os.path.join(cache_dir, ".deepep", "hybrid_ep", "jit")
         if os.path.exists(jit_cache_path):
             shutil.rmtree(jit_cache_path)
 
