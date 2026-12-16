@@ -209,28 +209,6 @@ struct NCCLGin {
         });
     }
 
-    template <typename team_t, int64_t kNumTimeoutCycles>
-    __device__ __forceinline__
-    void wait_signal(const int& signal_idx, const int& rank_idx) const {
-        IS_TEAM_WORLD_RAIL({
-            // NOTES: signals are rolling counters, whose width follows the shadow counter type
-            const auto shadow_ptr = gin.getSignalShadowPtr(signal_idx);
-            const auto target = ++(*shadow_ptr);
-            const auto result = gin.waitSignal(
-                ncclCoopThread(), signal_idx, target, sizeof(*shadow_ptr) * 8,
-                cuda::memory_order_acquire, kNumTimeoutCycles);
-            if (result != ncclSuccess) {
-                const auto signal = gin.readSignal(signal_idx, sizeof(*shadow_ptr) * 8, cuda::memory_order_acquire);
-                // This waiting thread owns the shadow entry; reload only for diagnostics
-                // to avoid keeping target live into the timeout path.
-                const uint64_t timeout_target = *static_cast<const volatile uint64_t*>(shadow_ptr);
-                printf("DeepEP Gin signal timeout, rank: %d, signal_idx: %d, signal: %lu, target: %lu\n",
-                       rank_idx, signal_idx, signal, timeout_target);
-                ptx::trap();
-            }
-        });
-    }
-
     // TODO: can we always use a single window?
     template <typename team_t,
               typename remote_action_t = ncclGin_None>

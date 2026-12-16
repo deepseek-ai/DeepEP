@@ -140,8 +140,11 @@ Context::Context(const int64_t& nccl_comm, const symmetric::shared_comm_t& share
         reqs.ginExclusiveContexts = true;
         reqs.ginQueueDepth = qp_depth > 0 ? qp_depth : kDefaultQPDepth;
 
-        // Customized RDMA barrier needs extra signals
-        reqs.ginSignalCount = num_ranks + 2 * 2;
+        if (allow_hybrid_mode)
+            reqs.railGinBarrierCount = kNumGinBarrierTags;
+        else
+            reqs.worldGinBarrierCount = kNumGinBarrierTags;
+
         if (allow_hybrid_mode and num_rdma_storage_bytes > 0) {
             reqs.ginCustomStride = gin_min_stride;
             reqs.ginConnectionType = NCCL_GIN_CONNECTION_CUSTOM_STRIDE;
