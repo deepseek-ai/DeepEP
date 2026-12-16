@@ -28,7 +28,7 @@ rdma_send_recv(const ncclDevComm_t nccl_dev_comm,
     const auto entry_idx = thread_idx % kNumThreadsPerQP;
 
     // NOTES: Only one CTA is launched, so resource sharing mode can be SHARING_CTA
-    const comm::NCCLGin gin(nccl_dev_comm, window, qp_idx, NCCL_GIN_RESOURCE_SHARING_CTA);
+    const comm::NCCLGin gin(nccl_dev_comm, window, nullptr, qp_idx, NCCL_GIN_RESOURCE_SHARING_CTA);
 
     // All ranks participate, even when their send list is empty.
     comm::scaleout_barrier_wo_local_sync<kNumRanks, kNumSMs, kNumThreads, kNumQPs,
@@ -45,7 +45,7 @@ rdma_send_recv(const ncclDevComm_t nccl_dev_comm,
             entry.num_bytes - offset : num_bytes_per_qp;
         // Skip self copy
         if (entry.src_rank_idx != entry.dst_rank_idx and num_bytes > 0)
-            gin.put<ncclTeamTagRail>(
+            gin.put_data<ncclTeamTagRail>(
                 math::advance_ptr(storage_ptr, entry.dst_offset + offset),
                 math::advance_ptr(entry.src_ptr, offset),
                 num_bytes, entry.dst_rank_idx);

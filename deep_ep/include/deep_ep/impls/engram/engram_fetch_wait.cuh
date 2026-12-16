@@ -19,7 +19,7 @@ engram_fetch_wait_impl(const ncclDevComm_t nccl_dev_comm,
     for (int peer_context_idx = thread_idx; peer_context_idx < num_active_peer_contexts; peer_context_idx += kNumThreads) {
         const auto context_idx = peer_context_idx / kNumRDMAPeers;
         const auto gin = comm::NCCLGin(
-            nccl_dev_comm, nccl_window, context_idx, NCCL_GIN_RESOURCE_SHARING_THREAD);
+            nccl_dev_comm, nccl_window, nullptr, context_idx, NCCL_GIN_RESOURCE_SHARING_THREAD);
 
         auto last_gin_req_int4 = __ldg(reinterpret_cast<int4*>(last_gin_requests + peer_context_idx));
         auto last_gin_req = *reinterpret_cast<ncclGinRequest_t*>(&last_gin_req_int4);

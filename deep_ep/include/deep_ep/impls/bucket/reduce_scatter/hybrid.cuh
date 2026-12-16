@@ -19,7 +19,7 @@ template <int kNumRDMARanks, int kNumNVLRanks,
           int kNumMultimemGroups = kNumMultimemWarps / kNumMultimemWarpsPerGroup,
           int kNumMultimemThreadsPerGroup = kNumMultimemWarpsPerGroup * 32>
 __global__ void __launch_bounds__(kNumThreads, 1)
-hybrid_reduce_scatter(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t window,
+hybrid_reduce_scatter(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t data_window, const ncclWindow_t signal_window,
                       void* workspace_ptr, void* buffer, void* buffer_multimem,
                       const float scale,
                       const int num_buckets,
@@ -71,7 +71,7 @@ hybrid_reduce_scatter(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t wind
         warp_idx / kNumMultimemWarpsPerGroup : warp_idx - kNumMultimemWarps;
     const auto [qp_idx, sharing_mode] =
         comm::get_qp_mode<kNumSMs, kNumQPs, kNumChannelsPerSM>(sm_idx, channel_idx);
-    const comm::NCCLGin gin(nccl_dev_comm, window, qp_idx, sharing_mode);
+    const comm::NCCLGin gin(nccl_dev_comm, data_window, signal_window, qp_idx, sharing_mode);
 
     // Shared memory and mbarriers
     extern __shared__ __align__(kNumTMAAlignmentBytes) int8_t smem[];
@@ -144,7 +144,7 @@ hybrid_reduce_scatter(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t wind
             // RDMA issue
             constexpr int kNumGlobalMultimemGroups = kNumSMs * kNumMultimemGroups;
             const auto multimem_group_idx = warp_idx - kNumMultimemWarps;
-            const auto chunks = layout::ChunkView2D<kNumRDMARanks, kNumSlotsPerRank, kNumChunkBytes>{workspace.chunk_storage};
+            const auto chunks = layout::ChunkView2D<kNumRDMARanks, kNumSlotsPerRank, kNumChunkBytes>{layout::get_bucket_chunk_storage(buffer)};
 
             // NOTES: must visit the same chunk sequence as the paired multimem group
             auto iterator = layout::ChunkIterator<kNumChunkBytes, kNumGlobalMultimemGroups>(num_buckets, buckets, sm_idx * kNumMultimemGroups + multimem_group_idx);
@@ -186,15 +186,11 @@ hybrid_reduce_scatter(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t wind
                         ptx::red_add_rel_gpu(tail_ptr, 1);
                     } else if (lane_idx < num_batch_peers) {
                         // Push the reduced chunk and publish its arrival
-                        gin.put<ncclTeamTagRail>(
+                        gin.put_data<ncclTeamTagRail>(
                             chunks.get_chunk_ptr(rdma_rank_idx, slot_idx),
                             src_ptr, iterator.num_chunk_bytes, dst_rdma_rank_idx,
                             ncclGinOptFlagsDefault,
-                            ncclGin_StrongVASignalAdd {
-                                .signalWindow = window,
-                                .signalOffset = gin.get_sym_offset(tail_ptr),
-                                .value = 1,
-                            });
+                            gin.make_strong_signal_add(tail_ptr, 1));
                     }
                     __syncwarp();
                 }
@@ -209,7 +205,7 @@ hybrid_reduce_scatter(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t wind
                 const int reduce_warp_idx = warp_idx - kNumMultimemWarps - kNumIssueWarps;
                 const auto mbarrier_ptr = reinterpret_cast<ptx::mbarrier*>(mbarriers + reduce_warp_idx);
                 const auto smem_ptr = smem + reduce_warp_idx * kNumSmemBytesPerReduceWarp;
-                const auto chunks = layout::ChunkView2D<kNumRDMARanks, kNumSlotsPerRank, kNumChunkBytes>{workspace.chunk_storage};
+                const auto chunks = layout::ChunkView2D<kNumRDMARanks, kNumSlotsPerRank, kNumChunkBytes>{layout::get_bucket_chunk_storage(buffer)};
                 ptx::arrival_phase phase = 0;
 
                 auto iterator = layout::ChunkIterator<kNumChunkBytes, kNumGlobalReduceWarps>(num_buckets, buckets, sm_idx * kNumReduceWarps + reduce_warp_idx);
@@ -273,11 +269,7 @@ hybrid_reduce_scatter(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t wind
                         if (i != 0 and iterator.chunk_idx < iterator.num_total_chunks - kNumSlotsPerRank) {
                             gin.signal<ncclTeamTagRail>(
                                 src_rdma_rank_idx,
-                                ncclGin_StrongVASignalAdd {
-                                    .signalWindow = window,
-                                    .signalOffset = gin.get_sym_offset(head_ptr),
-                                    .value = 1,
-                                });
+                                gin.make_strong_signal_add(head_ptr, 1));
                         }
                     }
                 }

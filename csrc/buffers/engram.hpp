@@ -211,7 +211,7 @@ public:
         );
 
         launch_engram_fetch(
-            context->dev_comm, context->window,
+            context->dev_comm, context->data_window,
             context->rdma_storage_windows_gpu,
             context->buffer,
             context->workspace,
@@ -237,7 +237,7 @@ public:
                 launch_engram_fetch_wait(
                     static_cast<ncclGinRequest_t*>(last_gin_requests[i].data_ptr()),
                     context->dev_comm,
-                    context->window,
+                    context->data_window,
                     num_rdma_peers,
                     num_active_gin_contexts,
                     at::cuda::getCurrentCUDAStream()

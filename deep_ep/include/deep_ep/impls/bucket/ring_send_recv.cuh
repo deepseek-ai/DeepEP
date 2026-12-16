@@ -14,7 +14,7 @@ template <bool kIsScaleupNVLink, bool kUseChunkStaging,
           int64_t kNumTimeoutCycles, int kContextIdx,
           int kNumThreads = 256>
 __global__ void __launch_bounds__(kNumThreads, 1)
-ring_send_recv(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t window,
+ring_send_recv(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t data_window, const ncclWindow_t signal_window,
                void* workspace_ptr, void* buffer,
                const int num_buckets, const int num_chunks, const int num_chunk_bytes,
                const int rdma_rank_idx, const int nvl_rank_idx,
@@ -30,7 +30,7 @@ ring_send_recv(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t window,
     const auto thread_idx = static_cast<int>(threadIdx.x);
     const auto warp_idx = ptx::get_warp_idx();
 
-    const comm::NCCLGin gin(nccl_dev_comm, window, warp_idx % kNumQPs, NCCL_GIN_RESOURCE_SHARING_CTA);
+    const comm::NCCLGin gin(nccl_dev_comm, data_window, signal_window, warp_idx % kNumQPs, NCCL_GIN_RESOURCE_SHARING_CTA);
     auto& workspace = *static_cast<layout::BucketWorkspace*>(workspace_ptr);
     auto& bucket_signals = workspace.signals[kContextIdx];
     auto& signals = bucket_signals.ring_send_recv;
@@ -64,7 +64,7 @@ ring_send_recv(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t window,
                 const auto qp_offset = min(static_cast<int64_t>(warp_idx) * num_bytes_per_qp, num_bucket_bytes);
                 const auto num_bytes = min(num_bytes_per_qp, num_bucket_bytes - qp_offset);
                 if (num_bytes > 0) {
-                    gin.put<ncclTeamTagRail>(
+                    gin.put_data<ncclTeamTagRail>(
                         math::advance_ptr(buffer, dst_offset + qp_offset),
                         math::advance_ptr(buffer, src_offset + qp_offset),
                         num_bytes, dst_rdma_rank_idx);
@@ -84,13 +84,10 @@ ring_send_recv(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t window,
                     const auto num_bytes = min(num_bytes_per_qp, num_bytes_in_chunk - qp_offset);
 
                     // Always signal even if this QP has nothing to send, so the CE wait stays uniform
-                    const ncclGin_WeakVASignalInc remote_action {
-                        .signalWindow = window,
-                        .signalOffset = gin.get_sym_offset(signals.tails[warp_idx] + chunk_idx),
-                    };
+                    const auto remote_action = gin.make_weak_signal_inc(signals.tails[warp_idx] + chunk_idx);
                     if (num_bytes > 0) {
-                        gin.put<ncclTeamTagRail>(
-                            workspace.chunk_storage.data + stage_offset + chunk_offset + qp_offset,
+                        gin.put_data<ncclTeamTagRail>(
+                            layout::get_bucket_chunk_storage(buffer).data + stage_offset + chunk_offset + qp_offset,
                             math::advance_ptr(buffer, src_offset + chunk_offset + qp_offset),
                             num_bytes, dst_rdma_rank_idx, 0, remote_action);
                     } else {

@@ -37,7 +37,7 @@ hybrid_combine_impl(nv_bfloat16* x,
                     int* psum_num_recv_tokens_per_scaleup_rank,
                     int* token_metadata_at_forward,
                     int* channel_linked_list,
-                    const ncclDevComm_t nccl_dev_comm, const ncclWindow_t nccl_window,
+                    const ncclDevComm_t nccl_dev_comm, const ncclWindow_t data_window, const ncclWindow_t signal_window,
                     void* buffer, void* workspace,
                     const int scaleout_rank_idx, const int scaleup_rank_idx,
                     int num_reduced_tokens) {
@@ -89,7 +89,7 @@ hybrid_combine_impl(nv_bfloat16* x,
     // Each warp is a channel
     const auto [qp_idx, sharing_mode] =
         comm::get_qp_mode<kNumSMs, kNumQPs, kNumChannelsPerSM>(sm_idx, warp_idx % kNumChannelsPerSM);
-    const auto gin = comm::NCCLGin(nccl_dev_comm, nccl_window, qp_idx, sharing_mode);
+    const auto gin = comm::NCCLGin(nccl_dev_comm, data_window, signal_window, qp_idx, sharing_mode);
 
     // Global parallel barriers for scale-out subteam and scale-up subteam
     // NOTES: this barrier needs a grid sync, as there are channel scale-up tail cleaning before
@@ -139,7 +139,7 @@ hybrid_combine_impl(nv_bfloat16* x,
                         // NOTES: save some traffic with `stored_old_num_tokens_sent`
                         // Also, we cannot rewrite a finished slot, if the peer is going to clean it
                         if (stored_num_tokens_sent[i] != stored_old_num_tokens_sent[i])
-                            ptx::st_release_sys(gin.get_sym_ptr<ncclTeamTagLsa>(tail_ptr, j), stored_num_tokens_sent[i]);
+                            ptx::st_release_sys(gin.get_signal_ptr<ncclTeamTagLsa>(tail_ptr, j), stored_num_tokens_sent[i]);
                         stored_old_num_tokens_sent[i] = stored_num_tokens_sent[i];
                     }
                 }
@@ -214,7 +214,7 @@ hybrid_combine_impl(nv_bfloat16* x,
                             .get_token_buffer(src_scaleout_rank_idx * kNumMaxTokensPerRank + src_token_idx);
                     }
                 }();
-                token_buffer.set_base_ptr(gin.get_sym_ptr<ncclTeamTagLsa>(token_buffer.get_base_ptr(), dst_scaleup_rank_idx));
+                token_buffer.set_base_ptr(gin.get_data_ptr<ncclTeamTagLsa>(token_buffer.get_base_ptr(), dst_scaleup_rank_idx));
 
                 // Some checks
                 EP_STATIC_ASSERT(kHidden % (32 * sizeof(int2) / sizeof(nv_bfloat16)) == 0, "Invalid hidden");
@@ -294,7 +294,7 @@ hybrid_combine_impl(nv_bfloat16* x,
                                 .get_rank_buffer(k)
                                 .get_token_buffer(src_scaleout_rank_idx * kNumMaxTokensPerRank + src_token_idx);
                             ptx::tma_store_1d(
-                                gin.get_sym_ptr<ncclTeamTagLsa>(dst_token_buffer.get_base_ptr(), dst_scaleup_rank_idx),
+                                gin.get_data_ptr<ncclTeamTagLsa>(dst_token_buffer.get_base_ptr(), dst_scaleup_rank_idx),
                                 tma_buffer.get_base_ptr(), token_layout.get_num_bytes<false>());
                             ptx::tma_store_commit();
                         }
@@ -375,7 +375,7 @@ hybrid_combine_impl(nv_bfloat16* x,
 
                 // Issue only if not local rank
                 if (last_src_scaleout_rank_idx != scaleout_rank_idx) {
-                    gin.put<ncclTeamTagRail>(
+                    gin.put_data<ncclTeamTagRail>(
                         last_recv_token_buffer_ptr,
                         last_send_token_buffer_ptr,
                         token_layout.get_num_bytes<false>(),
@@ -482,7 +482,7 @@ hybrid_combine_impl(nv_bfloat16* x,
                         // Issue IBGDA
                         topk_valid_mask ^= 1u << k;
                         if (src_scaleout_rank_idx != scaleout_rank_idx) {
-                            gin.put<ncclTeamTagRail>(
+                            gin.put_data<ncclTeamTagRail>(
                                 recv_buffer_ptr,
                                 send_buffer_ptr,
                                 token_layout.get_num_bytes<false>(),

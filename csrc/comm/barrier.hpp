@@ -26,7 +26,7 @@ static void barrier(const Context& group,
 
     // Launch
     launch_barrier(
-        group.dev_comm, group.window,
+        group.dev_comm, group.signal_window,
         signals,
         group.scaleout_rank_idx, group.scaleup_rank_idx,
         group.num_scaleout_ranks, group.num_scaleup_ranks,

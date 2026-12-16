@@ -12,18 +12,6 @@ namespace deep_ep::comm {
 
 static constexpr int64_t kNumOneSecCycles = 2000000000;  // An approximation of the GPU clock at 2000 MHz
 
-// Some reserved tags
-static constexpr int kDeviceBarrierTag = 0;
-static constexpr int kKernelBarrierTag = 1;
-static constexpr int kDispatchTag0 = 2;
-static constexpr int kDispatchTag1 = 3;
-static constexpr int kCombineTag0 = 4;
-static constexpr int kCombineTag1 = 5;
-static constexpr int kHybridDispatchTag0 = 6;
-static constexpr int kHybridDispatchTag1 = 7;
-static constexpr int kHybridCombineTag0 = 8;
-static constexpr int kHybridCombineTag1 = 9;
-
 template <int64_t kNumTimeoutCycles, typename func_t>
 __device__ __forceinline__ void timeout_while(const bool& condition, const func_t& func,
                                               int64_t start_clock = 0) {
@@ -98,7 +86,7 @@ __forceinline__ __device__ void nvlink_barrier_wo_local_sync(
     const auto signal_ptr = signals.get_nvl_barrier_signal_ptr(phase);
 
     for (int i = thread_idx; i < kNumRanks; i += kNumThreads) {
-        const auto dst_ptr = gin.get_sym_ptr<ncclTeamTagLsa>(signal_ptr, i);
+        const auto dst_ptr = gin.get_signal_ptr<ncclTeamTagLsa>(signal_ptr, i);
         ptx::red_add_rel_sys(dst_ptr, sign ? -1 : 1);
     }
     __syncthreads();
@@ -154,22 +142,26 @@ __forceinline__ __device__ void gin_barrier_wo_local_sync(
     }
 
     if (sm_idx == 0) {
-        const auto sync = [&](auto coop, auto contexts, ncclGinFenceLevel fence) {
+        const auto sync = [&](auto coop, auto contexts, ncclGinFenceLevel fence, int context_idx) {
             ncclGinBarrierSession<decltype(coop)> barrier(coop, contexts, team_t{}, kTag);
-            if (barrier.sync(coop, cuda::memory_order_acq_rel, fence, kNumTimeoutCycles) != ncclSuccess)
+            if (barrier.sync(coop, cuda::memory_order_acq_rel, fence, kNumTimeoutCycles) != ncclSuccess) {
+                const auto rank = std::is_same_v<team_t, ncclTeamTagWorld> ? gin.team_world.rank : gin.team_rail.rank;
+                printf("DeepEP GIN barrier timeout, team: %s, tag: %d, rank: %d, thread: %d, context: %d (-1 for all)\n",
+                       std::is_same_v<team_t, ncclTeamTagWorld> ? "world" : "rail", kTag, rank, thread_idx, context_idx);
                 ptx::trap();
+            }
         };
         if constexpr (not kFlushStores) {
             // Control-only barriers have no pending puts to publish.
-            sync(ncclCoopCta(), ncclGin(nccl_dev_comm, 0, NCCL_GIN_RESOURCE_SHARING_CTA), ncclGinFenceLevel::None);
+            sync(ncclCoopCta(), ncclGin(nccl_dev_comm, 0, NCCL_GIN_RESOURCE_SHARING_CTA), ncclGinFenceLevel::None, 0);
         } else if constexpr (kNumCollectiveQPs == kFlushAllAllocatedQPs) {
             // A rank-local QP tuning choice cannot select the collective signal set.
-            sync(ncclCoopCta(), ncclGinAllContexts(nccl_dev_comm), ncclGinFenceLevel::Put);
+            sync(ncclCoopCta(), ncclGinAllContexts(nccl_dev_comm), ncclGinFenceLevel::Put, kFlushAllAllocatedQPs);
         } else {
             // A signal on QP 0 cannot order puts on other QPs. Fence each active
             // context, leaving unrelated contexts out of the collective.
             for (int i = thread_idx / 32; i < kNumCollectiveQPs; i += kNumWarps)
-                sync(ncclCoopWarp(), ncclGin(nccl_dev_comm, i, NCCL_GIN_RESOURCE_SHARING_CTA), ncclGinFenceLevel::Put);
+                sync(ncclCoopWarp(), ncclGin(nccl_dev_comm, i, NCCL_GIN_RESOURCE_SHARING_CTA), ncclGinFenceLevel::Put, i);
             __syncthreads();
         }
     }

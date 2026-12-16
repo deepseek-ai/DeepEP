@@ -28,7 +28,8 @@ template <bool kIsScaleupNVLink,
           int kNumThreads = (kNumNVLWarps + kNumForwardWarps) * 32>
 __global__ void __launch_bounds__(kNumThreads, 1)
 hybrid_send_recv(const ncclDevComm_t nccl_dev_comm,
-                 const ncclWindow_t nccl_window,
+                 const ncclWindow_t data_window,
+                 const ncclWindow_t signal_window,
                  void* workspace_ptr,
                  void* storage_ptr,
                  const int num_nvl_send_entries,
@@ -67,7 +68,7 @@ hybrid_send_recv(const ncclDevComm_t nccl_dev_comm,
     const auto warp_idx = ptx::get_warp_idx();
     const auto global_warp_idx = sm_idx * kNumNVLWarps + warp_idx;
     const comm::NCCLGin gin(
-        nccl_dev_comm, nccl_window, 0, NCCL_GIN_RESOURCE_SHARING_GPU);
+        nccl_dev_comm, data_window, signal_window, 0, NCCL_GIN_RESOURCE_SHARING_GPU);
     const auto rdma_rank_idx = ncclTeamRail(nccl_dev_comm).rank;
     const auto nvl_rank_idx = ncclTeamLsa(nccl_dev_comm).rank;
 
@@ -82,7 +83,7 @@ hybrid_send_recv(const ncclDevComm_t nccl_dev_comm,
     auto* const num_forward_entries = shared.get_num_forward_entries_ptr();
     auto* const forward_entry_bases = shared.get_forward_entry_base_ptr(kNumNVLRanks);
     const auto chunks =
-        layout::ChunkView1D<kNumTotalSlots, kNumRDMAChunkBytes>{workspace.chunk_storage};
+        layout::ChunkView1D<kNumTotalSlots, kNumRDMAChunkBytes>{layout::get_bucket_chunk_storage(storage_ptr)};
 
     // Initialize counters and barriers
     const auto global_thread_idx = sm_idx * kNumThreads + thread_idx;
@@ -129,7 +130,7 @@ hybrid_send_recv(const ncclDevComm_t nccl_dev_comm,
         #pragma unroll
         for (int qp_idx = 0; qp_idx < kNumDirectRDMAQPs; ++ qp_idx) {
             const comm::NCCLGin gin(
-                nccl_dev_comm, nccl_window, qp_idx, NCCL_GIN_RESOURCE_SHARING_GPU);
+                nccl_dev_comm, data_window, signal_window, qp_idx, NCCL_GIN_RESOURCE_SHARING_GPU);
             for (int entry_idx = thread_idx; entry_idx < num_rdma_send_entries; entry_idx += kNumThreads) {
                 const auto& entry = rdma_send_entries[entry_idx];
                 const auto num_bytes_per_qp = math::align<int64_t>(
@@ -138,7 +139,7 @@ hybrid_send_recv(const ncclDevComm_t nccl_dev_comm,
                 const auto num_bytes = qp_idx + 1 == kNumDirectRDMAQPs ?
                     entry.num_bytes - offset : num_bytes_per_qp;
                 if (num_bytes > 0)
-                    gin.put<ncclTeamTagRail>(
+                    gin.put_data<ncclTeamTagRail>(
                         math::advance_ptr(storage_ptr, entry.dst_offset + offset),
                         math::advance_ptr(entry.src_ptr, offset),
                         num_bytes, entry.dst_rank_idx);
@@ -148,7 +149,7 @@ hybrid_send_recv(const ncclDevComm_t nccl_dev_comm,
 
     // Cache entry counts forwarded by this rank
     for (int src_nvl_rank_idx = thread_idx; src_nvl_rank_idx < kNumNVLRanks; src_nvl_rank_idx += kNumThreads)
-        num_forward_entries[src_nvl_rank_idx] = gin.get_sym_ptr<ncclTeamTagLsa>(
+        num_forward_entries[src_nvl_rank_idx] = gin.get_signal_ptr<ncclTeamTagLsa>(
             &forward_signals, src_nvl_rank_idx)->num_forward_entries[nvl_rank_idx];
 
     // Calculate the prefix sum
@@ -157,7 +158,7 @@ hybrid_send_recv(const ncclDevComm_t nccl_dev_comm,
          dst_nvl_rank_idx += kNumThreads) {
         int num_preceding_entries = 0;
         for (int src_nvl_rank_idx = 0; src_nvl_rank_idx < nvl_rank_idx; ++ src_nvl_rank_idx)
-            num_preceding_entries += gin.get_sym_ptr<ncclTeamTagLsa>(
+            num_preceding_entries += gin.get_signal_ptr<ncclTeamTagLsa>(
                 &forward_signals, src_nvl_rank_idx)->num_forward_entries[dst_nvl_rank_idx];
         forward_entry_bases[dst_nvl_rank_idx] =
             num_preceding_entries - forward_signals.forward_entry_offsets[dst_nvl_rank_idx];
@@ -190,7 +191,7 @@ hybrid_send_recv(const ncclDevComm_t nccl_dev_comm,
                             const auto target_signal =
                                 get_hybrid_target_signal<kNumNVLRanks>(
                                     nvl_rank_idx * layout::kNumMaxSendRecvEntries + entry_idx, slot_step);
-                            auto* const head_ptr = gin.get_sym_ptr<ncclTeamTagLsa>(
+                            auto* const head_ptr = gin.get_signal_ptr<ncclTeamTagLsa>(
                                 forward_signals.get_head_ptr(forward_entry_idx % kNumConcurrentEntries * kNumSlotsPerEntry +
                                     chunk_idx % kNumSlotsPerEntry),
                                 entry.dst_rank_idx % kNumNVLRanks);
@@ -218,7 +219,7 @@ hybrid_send_recv(const ncclDevComm_t nccl_dev_comm,
                             forward_entry_bases[entry.dst_rank_idx % kNumNVLRanks] + issue_entry_idx;
                         const auto slot_idx = forward_entry_idx % kNumConcurrentEntries * kNumSlotsPerEntry +
                             chunk_idx % kNumSlotsPerEntry;
-                        auto* const dst_ptr = gin.get_sym_ptr<ncclTeamTagLsa>(
+                        auto* const dst_ptr = gin.get_data_ptr<ncclTeamTagLsa>(
                             do_forward ? chunks.get_chunk_ptr(slot_idx) :
                                 math::advance_ptr(storage_ptr, entry.dst_offset + offset),
                             entry.dst_rank_idx % kNumNVLRanks);
@@ -248,7 +249,7 @@ hybrid_send_recv(const ncclDevComm_t nccl_dev_comm,
                             const auto target_signal =
                                 get_hybrid_target_signal<kNumNVLRanks>(
                                     nvl_rank_idx * layout::kNumMaxSendRecvEntries + issue_entry_idx, slot_step);
-                            auto* const tail_ptr = gin.get_sym_ptr<ncclTeamTagLsa>(
+                            auto* const tail_ptr = gin.get_signal_ptr<ncclTeamTagLsa>(
                                 forward_signals.get_tail_ptr(slot_idx),
                                 entry.dst_rank_idx % kNumNVLRanks);
                             ptx::st_release_sys(tail_ptr, target_signal);
@@ -276,7 +277,7 @@ hybrid_send_recv(const ncclDevComm_t nccl_dev_comm,
         // RDMA forwarding
         const auto qp_idx = thread_idx % kNumQPs;
         const comm::NCCLGin send_gin(
-            nccl_dev_comm, nccl_window, qp_idx, NCCL_GIN_RESOURCE_SHARING_GPU);
+            nccl_dev_comm, data_window, signal_window, qp_idx, NCCL_GIN_RESOURCE_SHARING_GPU);
 
         // Assign kNumSlotsPerEntry slots to each entry, shared across source ranks.
         const auto slot_idx = (sm_idx * kNumForwardWarps + warp_idx - kNumNVLWarps) * 32 + lane_idx;
@@ -286,7 +287,7 @@ hybrid_send_recv(const ncclDevComm_t nccl_dev_comm,
         bool head_published = false;
         int entry_idx = 0;
         layout::SendRecvEntry forward_entry;
-        const auto* src_signals = gin.get_sym_ptr<ncclTeamTagLsa>(
+        const auto* src_signals = gin.get_signal_ptr<ncclTeamTagLsa>(
             &forward_signals, src_nvl_rank_idx);
 
         const auto load_entry = [&]() {
@@ -295,7 +296,7 @@ hybrid_send_recv(const ncclDevComm_t nccl_dev_comm,
                    src_entry_idx >= num_forward_entries[src_nvl_rank_idx]) {
                 src_entry_idx -= num_forward_entries[src_nvl_rank_idx];
                 if (++ src_nvl_rank_idx < kNumNVLRanks)
-                    src_signals = gin.get_sym_ptr<ncclTeamTagLsa>(&forward_signals, src_nvl_rank_idx);
+                    src_signals = gin.get_signal_ptr<ncclTeamTagLsa>(&forward_signals, src_nvl_rank_idx);
             }
             if (slot_idx < kNumTotalSlots and src_nvl_rank_idx < kNumNVLRanks) {
                 entry_idx = src_signals->forward_entry_offsets[nvl_rank_idx] + src_entry_idx;
@@ -338,7 +339,7 @@ hybrid_send_recv(const ncclDevComm_t nccl_dev_comm,
                             forward_entry.num_bytes - offset));
 
                         // Forward the chunk to the destination over RDMA
-                        send_gin.put<ncclTeamTagRail>(
+                        send_gin.put_data<ncclTeamTagRail>(
                             math::advance_ptr(storage_ptr, forward_entry.dst_offset + offset),
                             chunks.get_chunk_ptr(slot_idx),
                             num_bytes, forward_entry.dst_rank_idx / kNumNVLRanks);

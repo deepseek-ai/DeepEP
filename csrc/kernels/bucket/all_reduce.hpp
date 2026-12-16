@@ -20,6 +20,8 @@ static void launch_all_reduce(
     const int& context_idx, const int& num_sms,
     const int64_t& num_timeout_cycles, const float& scale,
     const at::cuda::CUDAStream& stream) {
+    auto* const storage = layout::get_bucket_storage_ptr(context.buffer);
+    auto* const storage_multimem = layout::get_bucket_storage_ptr(context.buffer_multimem);
     // Checks
     EP_HOST_ASSERT(num_buckets > 0 and num_buckets <= comm::kNumMaxBuckets);
     EP_HOST_ASSERT(num_sms > 0 and num_sms <= jit->device.get_num_sms());
@@ -66,8 +68,8 @@ static void __instantiate_kernel() {{
         };
         jit->launch(
             kernel, options,
-            context.dev_comm, context.window,
-            context.workspace, context.buffer, context.buffer_multimem,
+            context.dev_comm, context.data_window, context.signal_window,
+            context.workspace, storage, storage_multimem,
             scale, num_buckets, buckets
         );
     } else if (context.num_rdma_ranks == 1) {
@@ -95,8 +97,8 @@ static void __instantiate_kernel() {{
         };
         jit->launch(
             kernel, options,
-            context.dev_comm, context.window,
-            context.workspace, context.buffer_multimem,
+            context.dev_comm, context.signal_window,
+            context.workspace, storage_multimem,
             scale, num_buckets,
             buckets
         );
@@ -133,8 +135,8 @@ static void __instantiate_kernel() {{
         };
         jit->launch(
             kernel, options,
-            context.dev_comm, context.window,
-            context.workspace, context.buffer,
+            context.dev_comm, context.data_window, context.signal_window,
+            context.workspace, storage,
             scale, num_buckets,
             buckets
         );

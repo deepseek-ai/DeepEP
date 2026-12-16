@@ -38,7 +38,7 @@ dispatch_impl(
     int* dst_buffer_slot_idx,
     const int num_tokens,
     const int sf_token_stride, const int sf_hidden_stride,
-    const ncclDevComm_t nccl_dev_comm, const ncclWindow_t nccl_window, void* buffer,
+    const ncclDevComm_t nccl_dev_comm, const ncclWindow_t data_window, const ncclWindow_t signal_window, void* buffer,
     void* workspace, void* mapped_host_workspace,
     const int rank_idx
 ) {
@@ -67,7 +67,7 @@ dispatch_impl(
     // We treat each warp as a "channel"
     const auto [qp_idx, sharing_mode] = comm::get_qp_mode<kNumSMs, kNumQPs, kNumDispatchWarps, (kNumNotifyWarps > 0)>(
         sm_idx, warp_idx - kNumNotifyWarps, warp_idx < kNumNotifyWarps);
-    const auto gin = comm::NCCLGin(nccl_dev_comm, nccl_window, qp_idx, sharing_mode);
+    const auto gin = comm::NCCLGin(nccl_dev_comm, data_window, signal_window, qp_idx, sharing_mode);
 
     // Barrier without TMA store flush, without prologue grid sync
     comm::gpu_barrier<kIsScaleupNVLink, 1, kNumRanks,
@@ -172,7 +172,7 @@ dispatch_impl(
                 for (int i = thread_idx; i < kNumRanks; i += kNumNotifyThreads) {
                     const auto src_ptr = workspace_layout.get_scaleup_expert_count_ptr<true>() + kNumExpertsPerRank * i;
                     const auto dst_ptr = workspace_layout.get_scaleup_expert_count_ptr<false>() + kNumExpertsPerRank * rank_idx;
-                    gin.put<team_t>(dst_ptr, src_ptr, kNumExpertsPerRank * sizeof(int64_t), i);
+                    gin.put_signal<team_t>(dst_ptr, src_ptr, kNumExpertsPerRank * sizeof(int64_t), i);
                 }
             }
 
@@ -367,7 +367,7 @@ dispatch_impl(
             // Issue TMA NVLink stores
             EP_STATIC_ASSERT(kNumTopk <= 32, "Invalid top-k selection");
             const auto dst_ptr = stored_dst_slot_idx >= 0 ?
-                gin.get_sym_ptr<team_t>(recv_buffer.get_token_buffer(stored_dst_slot_idx).get_base_ptr(), stored_dst_rank_idx) :
+                gin.get_data_ptr<team_t>(recv_buffer.get_token_buffer(stored_dst_slot_idx).get_base_ptr(), stored_dst_rank_idx) :
                 nullptr;
             if (dst_ptr != nullptr)
                 ptx::tma_store_1d(dst_ptr, tma_buffer.get_base_ptr(), tma_buffer.get_num_bytes<false>());
@@ -382,7 +382,7 @@ dispatch_impl(
 
                 // NOTES: we should skip the NVLink accessible ranks
                 if (stored_dst_slot_idx >= 0 and dst_ptr == nullptr) {
-                    gin.put<team_t>(recv_buffer.get_token_buffer(stored_dst_slot_idx).get_base_ptr(),
+                    gin.put_data<team_t>(recv_buffer.get_token_buffer(stored_dst_slot_idx).get_base_ptr(),
                                     send_buffer_ptr, tma_buffer.get_num_bytes<false>(), stored_dst_rank_idx);
                 }
                 __syncwarp();

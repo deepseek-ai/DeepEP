@@ -82,4 +82,21 @@ constexpr int kFlushAllAllocatedQPs = -1;
 constexpr int kDefaultQPDepth = 1024;
 constexpr int kNumMaxSignalBytes = 32 * 1024 * 1024;
 
+namespace comm {
+
+// GIN barrier sessions use one reserved index per tag.
+static constexpr int kDeviceBarrierTag = 0;
+static constexpr int kKernelBarrierTag = 1;
+static constexpr int kDispatchTag0 = 2;
+static constexpr int kDispatchTag1 = 3;
+static constexpr int kCombineTag0 = 4;
+static constexpr int kCombineTag1 = 5;
+static constexpr int kHybridDispatchTag0 = 6;
+static constexpr int kHybridDispatchTag1 = 7;
+static constexpr int kHybridCombineTag0 = 8;
+static constexpr int kHybridCombineTag1 = 9;
+static constexpr int kNumGinBarrierTags = kHybridCombineTag1 + 1;
+
+} // namespace comm
+
 } // namespace deep_ep

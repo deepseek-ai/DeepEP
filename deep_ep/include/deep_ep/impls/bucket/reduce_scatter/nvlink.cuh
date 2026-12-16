@@ -29,7 +29,7 @@ nvlink_reduce_scatter(const ncclDevComm_t nccl_dev_comm, const ncclWindow_t wind
     // Barrier to ensure data is arrived
     auto& workspace = *static_cast<layout::BucketWorkspace*>(workspace_ptr);
     auto& barrier_signals = workspace.signals[kContextIdx].barrier;
-    const comm::NCCLGin gin(nccl_dev_comm, window, 0);
+    const comm::NCCLGin gin(nccl_dev_comm, nullptr, window, 0);
     comm::gpu_barrier<true, 1, kNumRanks,
                       kNumSMs, kNumThreads, 1,
                       kNumTimeoutCycles, comm::kKernelBarrierTag, false, true, true>(
