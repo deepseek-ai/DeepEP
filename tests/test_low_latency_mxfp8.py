@@ -8,12 +8,15 @@ from utils import get_global_token_idxs, init_dist
 
 
 def linearize_scales(scales: torch.Tensor) -> torch.Tensor:
-    """Reorder the swizzled scales into `[num_local_experts, padded_capacity, hidden // 32]`."""
+    """Expose UE8M0 bytes in token and channel order, including any tile padding."""
+    if scales.dtype == torch.int32:
+        return scales.contiguous().view(torch.uint8)
     return scales.permute(5, 2, 1, 0, 4, 3).reshape(scales.size(5), scales.size(2) * 128, -1)
 
 
 def test_mxfp8_dispatch(num_tokens: int, hidden: int, num_experts: int, num_topk: int,
-                       rank: int, num_ranks: int, group: dist.ProcessGroup, buffer: deep_ep.Buffer):
+                       rank: int, num_ranks: int, group: dist.ProcessGroup, buffer: deep_ep.Buffer,
+                       swizzle_mxfp8_scales: bool):
     """Compare fused dispatch with BF16 dispatch followed by MXFP8 quantization.
 
     Requires SM100+ and FlashInfer's grouped MXFP8 quantizer. Covers unequal token counts,
@@ -24,6 +27,8 @@ def test_mxfp8_dispatch(num_tokens: int, hidden: int, num_experts: int, num_topk
     num_local_experts = num_experts // num_ranks
     capacity = num_tokens * num_ranks
     padded_capacity = (capacity + 127) // 128 * 128
+    # Exercise the existing call without the new keyword as well as the opt-in layout.
+    layout_kwargs = {} if swizzle_mxfp8_scales else dict(swizzle_mxfp8_scales=False)
 
     def linear_scales(scales):
         return linearize_scales(scales)[:, :capacity]
@@ -91,7 +96,7 @@ def test_mxfp8_dispatch(num_tokens: int, hidden: int, num_experts: int, num_topk
             def run():
                 received, counts, handle, event, hook = buffer.low_latency_dispatch(
                     x, topk_idx, num_tokens, num_experts, use_fp8=False, use_mxfp8=True,
-                    async_finish=mode == 'async', return_recv_hook=mode in ('hook', 'graph'))
+                    async_finish=mode == 'async', return_recv_hook=mode in ('hook', 'graph'), **layout_kwargs)
                 if hook is not None:
                     hook()
                 elif mode == 'async':
@@ -118,8 +123,14 @@ def test_mxfp8_dispatch(num_tokens: int, hidden: int, num_experts: int, num_topk
             q, scales = received
             assert q.shape == (num_local_experts, capacity, hidden)
             assert q.dtype == torch.float8_e4m3fn and q.is_contiguous()
-            assert scales.shape == (32, 4, padded_capacity // 128, 4, hidden // 128, num_local_experts)
-            assert scales.dtype == torch.uint8
+            if swizzle_mxfp8_scales:
+                assert scales.shape == (32, 4, padded_capacity // 128, 4, hidden // 128, num_local_experts)
+                assert scales.dtype == torch.uint8
+                assert scales.permute(5, 2, 4, 0, 1, 3).is_contiguous()
+            else:
+                assert scales.shape == (num_local_experts, capacity, hidden // 128)
+                assert scales.dtype == torch.int32
+                assert scales.stride() == (capacity * (hidden // 128), 1, capacity)
             ids = get_global_token_idxs(counts, handle[0], handle[1],
                                        num_local_experts, num_ranks, num_tokens)
             s, ref_s = linear_scales(scales), linear_scales(ref_s)
@@ -132,12 +143,13 @@ def test_mxfp8_dispatch(num_tokens: int, hidden: int, num_experts: int, num_topk
                 torch.testing.assert_close(s[expert, :n][order], ref_s[expert, :n][ref_order], atol=0, rtol=0)
             torch.testing.assert_close(output, ref_output, atol=0, rtol=0, equal_nan=pattern == 'extreme')
             if rank == 0:
-                print(f'MXFP8 passed: {pattern=}, {mode=}, {hidden=}, {capacity=}', flush=True)
+                print(f'MXFP8 passed: {pattern=}, {mode=}, {hidden=}, {capacity=}, {swizzle_mxfp8_scales=}', flush=True)
     dist.barrier(group=group)
 
 
 def test_mxfp8_nan(num_tokens: int, hidden: int, num_experts: int, num_topk: int,
-                   rank: int, num_ranks: int, group: dist.ProcessGroup, buffer: deep_ep.Buffer):
+                   rank: int, num_ranks: int, group: dist.ProcessGroup, buffer: deep_ep.Buffer,
+                   swizzle_mxfp8_scales: bool):
     """A NaN encodes as 448 and leaves the scale and the other values of its block unchanged.
 
     Only an all-NaN block has a NaN scale. All tokens are identical, so the receive order does not matter.
@@ -161,7 +173,8 @@ def test_mxfp8_nan(num_tokens: int, hidden: int, num_experts: int, num_topk: int
 
     def dispatch(tokens):
         (q, scales), counts, _, _, _ = buffer.low_latency_dispatch(
-            tokens, topk_idx, num_tokens, num_experts, use_fp8=False, use_mxfp8=True)
+            tokens, topk_idx, num_tokens, num_experts, use_fp8=False, use_mxfp8=True,
+            swizzle_mxfp8_scales=swizzle_mxfp8_scales)
         return q.float(), linearize_scales(scales), counts
 
     ref_q, ref_s, ref_counts = dispatch(x_without_nan)
@@ -179,7 +192,8 @@ def test_mxfp8_nan(num_tokens: int, hidden: int, num_experts: int, num_topk: int
 
 
 def test_mxfp8_topk_weights(num_tokens: int, hidden: int, num_experts: int, num_topk: int,
-                            rank: int, num_ranks: int, group: dist.ProcessGroup, buffer: deep_ep.Buffer):
+                            rank: int, num_ranks: int, group: dist.ProcessGroup, buffer: deep_ep.Buffer,
+                            swizzle_mxfp8_scales: bool):
     """Dispatching the top-k weights along with the tokens leaves the values and scales unchanged."""
     num_local_experts = num_experts // num_ranks
     capacity = num_tokens * num_ranks
@@ -193,7 +207,8 @@ def test_mxfp8_topk_weights(num_tokens: int, hidden: int, num_experts: int, num_
 
     def dispatch(**kwargs):
         (q, scales), counts, *extra, handle, _, hook = buffer.low_latency_dispatch(
-            x, topk_idx, num_tokens, num_experts, use_fp8=False, use_mxfp8=True, return_recv_hook=True, **kwargs)
+            x, topk_idx, num_tokens, num_experts, use_fp8=False, use_mxfp8=True,
+            swizzle_mxfp8_scales=swizzle_mxfp8_scales, return_recv_hook=True, **kwargs)
         hook()
         ids = get_global_token_idxs(counts, handle[0], handle[1], num_local_experts, num_ranks, num_tokens)
         return q.view(torch.uint8), linearize_scales(scales), counts, ids, extra
@@ -225,11 +240,12 @@ def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
                             num_qps_per_rank=num_experts // num_ranks,
                             allow_nvlink_for_low_latency_mode=not args.disable_nvlink, explicitly_destroy=True,
                             allow_mnnvl=args.allow_mnnvl)
-    test_mxfp8_dispatch(num_tokens, hidden, num_experts, num_topk, rank, num_ranks, group, buffer)
-    test_mxfp8_nan(num_tokens, hidden, num_experts, num_topk, rank, num_ranks, group, buffer)
-    # The dispatch sends the top-k weights only between peer-to-peer mapped ranks.
-    if not args.disable_nvlink:
-        test_mxfp8_topk_weights(num_tokens, hidden, num_experts, num_topk, rank, num_ranks, group, buffer)
+    for swizzle_mxfp8_scales in (True, False):
+        test_mxfp8_dispatch(num_tokens, hidden, num_experts, num_topk, rank, num_ranks, group, buffer, swizzle_mxfp8_scales)
+        test_mxfp8_nan(num_tokens, hidden, num_experts, num_topk, rank, num_ranks, group, buffer, swizzle_mxfp8_scales)
+        # The dispatch sends the top-k weights only between peer-to-peer mapped ranks.
+        if not args.disable_nvlink:
+            test_mxfp8_topk_weights(num_tokens, hidden, num_experts, num_topk, rank, num_ranks, group, buffer, swizzle_mxfp8_scales)
     buffer.destroy()
     dist.destroy_process_group()
 

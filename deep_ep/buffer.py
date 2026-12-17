@@ -646,7 +646,7 @@ class Buffer:
                              use_fp8: bool = True, round_scale: bool = False, use_ue8m0: bool = False,
                              use_nvfp4: bool = False, use_ue8m0_for_sf: bool = False,
                              async_finish: bool = False, return_recv_hook: bool = False,
-                             *, use_mxfp8: bool = False):
+                             *, use_mxfp8: bool = False, swizzle_mxfp8_scales: bool = True):
         """
         A low-latency implementation for dispatching with IBGDA.
         This kernel requires all the ranks (no matter intranode or internode) should be visible via RDMA
@@ -684,6 +684,8 @@ class Buffer:
                 `round_scale`, `use_ue8m0`, `use_ue8m0_for_sf` and `x_global_scale` must remain unset.
                 NaN and infinite values encode as 448. An infinity zeroes the other values of its block, while a
                 NaN leaves them and the scale unchanged unless the whole block is NaN.
+            swizzle_mxfp8_scales: controls the receive layout when `use_mxfp8=True`. Set to `False` to
+                write packed MN-major scales directly. Both layouts use the same quantization and wire format.
 
         Returns:
             recv_x: a tensor or tuple with received tokens for each expert.
@@ -700,9 +702,11 @@ class Buffer:
                 `[32, 4, num_max_dispatch_tokens_per_rank * num_ranks // 128, 4, hidden // 64, num_local_experts]` with `torch.float8_e4m3fn`.
                 With `use_mxfp8=True`: values have shape
                 `[num_local_experts, num_max_dispatch_tokens_per_rank * num_ranks, hidden]` with `torch.float8_e4m3fn`.
-                Scales are `torch.uint8` UE8M0 bytes with logical shape `[32, 4, ceil(capacity / 128), 4,
+                By default, scales are `torch.uint8` UE8M0 bytes with logical shape `[32, 4, ceil(capacity / 128), 4,
                 hidden // 128, num_local_experts]` and physical layout `[num_local_experts, ceil(capacity / 128),
                 hidden // 128, 32, 4, 4]`, where `capacity = num_max_dispatch_tokens_per_rank * num_ranks`.
+                With `swizzle_mxfp8_scales=False`, scales have shape `[num_local_experts, capacity, hidden // 128]`
+                and token stride 1. Each `torch.int32` holds four consecutive UE8M0 bytes in channel order.
                 Only received rows and their scales are initialized. No global scale is needed.
                 With all quantization modes disabled, the result would be a tensor shaped as
                 `[num_local_experts, num_max_dispatch_tokens_per_rank * num_ranks, hidden]` with `torch.bfloat16`.
@@ -733,7 +737,7 @@ class Buffer:
                                               num_max_dispatch_tokens_per_rank, num_experts,
                                               use_fp8, round_scale, use_ue8m0,
                                               use_nvfp4, use_ue8m0_for_sf, use_mxfp8,
-                                              async_finish, return_recv_hook)
+                                              async_finish, return_recv_hook, swizzle_mxfp8_scales)
         handle = (packed_recv_src_info, packed_recv_layout_range, num_max_dispatch_tokens_per_rank, x.size(1), num_experts)
         tensors_to_record = (x, topk_idx,
                              packed_recv_x, packed_recv_x_scales, packed_recv_count,
