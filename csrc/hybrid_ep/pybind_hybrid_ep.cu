@@ -7,6 +7,7 @@
 #include <pybind11/stl.h>
 #include "allocator/allocator.cuh"
 #include "hybrid_ep.cuh"
+#include "jit/compiler.cuh"
 #include "utils.cuh"
 #include "config.cuh"
 
@@ -15,6 +16,8 @@ namespace py = pybind11;
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.doc() = "HybridEP, efficiently enable the expert-parallel communication in "
               "the Hopper+ architectures";
+
+    m.def("get_jit_dir", &get_jit_dir, "Return the active HybridEP JIT kernel cache directory");
     
     pybind11::class_<ExtendedMemoryAllocator>(m, "ExtendedMemoryAllocator")
         .def(py::init<>())
@@ -180,7 +183,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
             py::arg("node_rank"),
             py::arg("group_size"),
             py::arg("base_path"),
-            py::arg("load_cached_kernels") = false,
+            py::arg("load_cached_kernels") = true,
             py::arg("use_shared_buffer") = true,
             py::arg("enable_custom_allgather") = true)
         .def_readonly("buffer_generation", &HybridEPBuffer::buffer_generation)

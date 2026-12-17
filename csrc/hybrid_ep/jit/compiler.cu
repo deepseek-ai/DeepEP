@@ -3,11 +3,36 @@
 
 #include "compiler.cuh"
 #include <any>
+#include <cctype>
 #include <cstdio>
+#include <fcntl.h>
+#include <sys/file.h>
 #include <unistd.h>
 #include <pwd.h>
 #include <sys/types.h>
 #include <stdexcept>
+
+namespace {
+
+struct ScopedFileLock {
+    int fd = -1;
+    explicit ScopedFileLock(const std::string& lock_path) {
+        fd = ::open(lock_path.c_str(), O_CREAT | O_RDWR, 0666);
+        if (fd >= 0) {
+            ::flock(fd, LOCK_EX);
+        }
+    }
+    ~ScopedFileLock() {
+        if (fd >= 0) {
+            ::flock(fd, LOCK_UN);
+            ::close(fd);
+        }
+    }
+    ScopedFileLock(const ScopedFileLock&) = delete;
+    ScopedFileLock& operator=(const ScopedFileLock&) = delete;
+};
+
+}  // namespace
 
 inline std::string get_env(std::string name) {
     const char* env = std::getenv(name.c_str());
@@ -17,24 +42,90 @@ inline std::string get_env(std::string name) {
     return std::string(env);
 }
 
+static std::string get_cache_flavor_tag() {
+    std::string sm_override = get_env("HYBRID_EP_SM_ARCH");
+    std::string sm_tag;
+    if (get_env("HYBRID_EP_USE_ALL_SM_ARCH") == "1") {
+        sm_tag = "all_" + std::string(SM_ARCH);
+    } else if (!sm_override.empty()) {
+        sm_tag = "sm_" + sm_override;
+    } else {
+        int device = 0, cc_major = 0, cc_minor = 0;
+        if (cudaGetDevice(&device) == cudaSuccess &&
+            cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess &&
+            cudaDeviceGetAttribute(&cc_minor, cudaDevAttrComputeCapabilityMinor, device) == cudaSuccess) {
+            sm_tag = "sm_" + std::to_string(cc_major) + std::to_string(cc_minor);
+        } else {
+            sm_tag = "sm_" + std::string(SM_ARCH);
+        }
+    }
+    for (char& c : sm_tag) {
+        if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_') {
+            c = '_';
+        }
+    }
+    std::string flavor = sm_tag + "_cu" + std::to_string(CUDART_VERSION);
+#ifdef HYBRID_EP_BUILD_MULTINODE_ENABLE
+    flavor += "_mn";
+#ifdef USE_NIXL
+    flavor += "_nixl";
+#endif
+#endif
+    return flavor;
+}
+
 std::string get_jit_dir() {
     std::string cache_dir = get_env("HYBRID_EP_CACHE_DIR");
+    if (cache_dir.empty()) {
+        cache_dir = get_env("HOME");
+    }
     if (cache_dir.empty()) {
         struct passwd* pw = getpwuid(getuid());
         if (pw != nullptr && pw->pw_dir != nullptr) {
             cache_dir = pw->pw_dir;
         }
-        if (cache_dir.empty()) {
-            cache_dir = "/tmp";  // Fallback 
-        }
     }
-    // Use process-specific subdirectory to avoid race conditions when multiple
-    // processes compile kernels concurrently (e.g., torch.multiprocessing.spawn).
-    // Without this, one process could overwrite key.so while another loads it,
-    // causing "bad any_cast" when the wrong kernel type is loaded.
+    if (cache_dir.empty()) {
+        cache_dir = "/tmp";  // Fallback
+    }
     std::string base_jit = cache_dir + "/.deepep/hybrid_ep/jit";
-    std::string proc_jit = base_jit + "/proc-" + std::to_string(getpid());
-    return proc_jit;
+    if (get_env("HYBRID_EP_DISABLE_CACHE") == "1") {
+        return base_jit + "/proc-" + std::to_string(getpid());
+    }
+    return base_jit + "/" + get_cache_flavor_tag();
+}
+
+static bool try_ensure_writable_dir(const std::string& dir) {
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    if (ec) {
+        return false;
+    }
+    return ::access(dir.c_str(), W_OK | X_OK) == 0;
+}
+
+static std::string resolve_writable_jit_dir(const std::string& preferred_dir) {
+    if (try_ensure_writable_dir(preferred_dir)) {
+        return preferred_dir;
+    }
+    std::string tmp_base = "/tmp/.deepep/hybrid_ep/jit";
+    std::string fallback = (get_env("HYBRID_EP_DISABLE_CACHE") == "1")
+        ? (tmp_base + "/proc-" + std::to_string(getpid()))
+        : (tmp_base + "/" + get_cache_flavor_tag());
+    if (fallback != preferred_dir && try_ensure_writable_dir(fallback)) {
+        printf("[Warning] HybridEP JIT cache dir '%s' is not writable; falling back to '%s'\n",
+               preferred_dir.c_str(), fallback.c_str());
+        return fallback;
+    }
+    std::string proc_fallback = tmp_base + "/proc-" + std::to_string(getpid());
+    if (proc_fallback != preferred_dir && try_ensure_writable_dir(proc_fallback)) {
+        printf("[Warning] HybridEP JIT cache dir '%s' is not writable; falling back to '%s'\n",
+               preferred_dir.c_str(), proc_fallback.c_str());
+        return proc_fallback;
+    }
+    throw std::runtime_error(
+        "Failed to create writable HybridEP JIT cache directory (tried '" +
+        preferred_dir + "' and '" + proc_fallback + "')");
 }
 
 NVCCCompiler::NVCCCompiler(std::string base_path, std::string comm_id): 
@@ -43,8 +134,13 @@ NVCCCompiler::NVCCCompiler(std::string base_path, std::string comm_id):
 
     nvcc_path = get_env("CUDA_HOME") + "/bin/nvcc";
 
-    // Init the flags to compiler
-    std::string sm_arch_flags = convert_to_nvcc_arch_flags(SM_ARCH);
+    // Target active device SM by default (convert_to_nvcc_arch_flags("") auto-detects
+    // current compute capability). Set HYBRID_EP_SM_ARCH to override or
+    // HYBRID_EP_USE_ALL_SM_ARCH=1 to compile all build-time SM_ARCH targets.
+    std::string arch_list = (get_env("HYBRID_EP_USE_ALL_SM_ARCH") == "1")
+        ? std::string(SM_ARCH)
+        : get_env("HYBRID_EP_SM_ARCH");
+    std::string sm_arch_flags = convert_to_nvcc_arch_flags(arch_list);
     std::string flags = "-std=c++17 " + sm_arch_flags +
             " -O3 --expt-relaxed-constexpr "
             " -Xcompiler -fPIC -shared ";
@@ -111,28 +207,47 @@ NVCCCompiler::NVCCCompiler(std::string base_path, std::string comm_id):
   
 
 std::string NVCCCompiler::build(std::string code, std::string signature, int local_rank, int node_rank, int num_of_nodes, bool enable_permute_fusion, bool enable_token_drop) {
-    // Create the source directory
-    std::filesystem::create_directories(jit_dir);
+    const bool use_shared_cache = (get_env("HYBRID_EP_DISABLE_CACHE") != "1");
+    std::error_code exist_ec;
+    std::string preferred_final = jit_dir + "/" + signature + ".so";
+    // Fast path: allow cache hits from read-only pre-populated cache directories.
+    if (use_shared_cache && std::filesystem::exists(preferred_final, exist_ec)) {
+        return preferred_final;
+    }
 
-    // Get a unique signature for each run
+    // Cache miss: ensure a writable directory, falling back to /tmp if preferred_dir is read-only.
+    std::string build_dir = resolve_writable_jit_dir(jit_dir);
+    std::string final_path = build_dir + "/" + signature + ".so";
+    if (use_shared_cache && std::filesystem::exists(final_path, exist_ec)) {
+        return final_path;
+    }
+
+    // Serialize concurrent cold compiles of the same kernel across ranks/processes
+    // on the same filesystem so only one process invokes nvcc.
+    std::string lock_path = build_dir + "/.lock-" + signature;
+    ScopedFileLock lock(lock_path);
+    if (use_shared_cache && std::filesystem::exists(final_path, exist_ec)) {
+        return final_path;
+    }
+
+    // Compile to hidden temporary paths so concurrent directory scans never see
+    // half-written .so files, then atomically rename into final_path.
     auto now = std::chrono::steady_clock::now();
     auto ns  = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
-    std::string timestamp_str = std::to_string(ns);
-    std::string extended_signature = signature + "-rank-" + std::to_string(local_rank) + "-node-" + std::to_string(node_rank) + "-" + timestamp_str + "-" + comm_id;
+    std::string tmp_suffix = signature + "-pid" + std::to_string(getpid()) + "-r" + std::to_string(local_rank) + "-n" + std::to_string(node_rank) + "-" + std::to_string(ns);
 
-    // Write the code to the source file
-    std::string source_path =
-        jit_dir + "/" + extended_signature + ".cu";
-    // Remove the source file if it exists
+    std::string source_path = build_dir + "/.tmp-" + tmp_suffix + ".cu";
     remove(source_path.c_str());
-    std::ofstream out(source_path, std::ios::binary);
-    out.write(code.data(), code.size());
-    out.close();
+    {
+        std::ofstream out(source_path, std::ios::binary);
+        out.write(code.data(), code.size());
+        if (!out.good()) {
+            throw std::runtime_error("Failed to write JIT source file: " + source_path);
+        }
+    }
 
-    std::string output_path =
-        jit_dir + "/" + extended_signature + ".so";
-    // Remove the output .so file if it exists
-    remove(output_path.c_str());
+    std::string tmp_output_path = build_dir + "/.tmp-" + tmp_suffix + ".so.tmp";
+    remove(tmp_output_path.c_str());
 
     // Build extra define flags
     std::string extra_flags;
@@ -147,24 +262,34 @@ std::string NVCCCompiler::build(std::string code, std::string signature, int loc
     std::string compile_command;
     if(num_of_nodes > 1) {
 #ifdef USE_NIXL
-        compile_command = nvcc_path + " " + inter_node_flags + extra_flags + " " + source_path + " -o " + output_path;
+        compile_command = nvcc_path + " " + inter_node_flags + extra_flags + " " + source_path + " -o " + tmp_output_path;
 #else
-        compile_command = nvcc_path + " " + inter_node_flags + extra_flags + " " + source_path + " " + objs + " -o " + output_path;
+        compile_command = nvcc_path + " " + inter_node_flags + extra_flags + " " + source_path + " " + objs + " -o " + tmp_output_path;
 #endif
     }else {
-        compile_command = nvcc_path + " " + intra_node_flags + extra_flags + " " + source_path + " -o " + output_path;
+        compile_command = nvcc_path + " " + intra_node_flags + extra_flags + " " + source_path + " -o " + tmp_output_path;
     }
     
     // Run the compile command
     auto ret = std::system(compile_command.c_str());
+    remove(source_path.c_str());
     if (ret != 0) {
+        remove(tmp_output_path.c_str());
         throw std::runtime_error("Failed to compile the code, compile command: " + compile_command);
     }
 
-    // Remove the source file after compilation
-    remove(source_path.c_str());
+    // Atomically publish the compiled library into the shared cache path.
+    std::error_code ec;
+    std::filesystem::rename(tmp_output_path, final_path, ec);
+    if (ec) {
+        if (std::filesystem::exists(final_path)) {
+            std::filesystem::remove(tmp_output_path, ec);
+            return final_path;
+        }
+        return tmp_output_path;
+    }
 
-    return output_path;
+    return final_path;
 }
 
 std::any NVCCCompiler::get_instance(std::string library_path, std::string kernel_key) {
@@ -185,19 +310,6 @@ std::any NVCCCompiler::get_instance(std::string library_path, std::string kernel
     if (get_ptr == nullptr) {
         throw std::runtime_error("Failed to get the function pointer from the library: " +
                                 library_path);
-    }
-
-    // Unique the compiled lib from different rank
-    std::string unique_library_path = jit_dir + "/" + kernel_key + ".so";
-    if (library_path != unique_library_path) {
-        std::error_code ec;
-        std::filesystem::rename(library_path, unique_library_path, ec); 
-        if (ec) {
-            // If rename failed, the comm should not be blocked, so we just print a warning message
-            printf("[Warning] Failed to unique the library: %s -> %s, err: %s\n",
-                   library_path.c_str(), unique_library_path.c_str(), ec.message().c_str());
-            std::filesystem::remove(library_path, ec); // best-effort cleanup
-        }
     }
 
     // Run the get_function_ptr, then we get the compiled template
@@ -276,14 +388,29 @@ std::string NVCCCompiler::get_combine_code(HybridEpConfigInstance config) {
 
 KernelCache::KernelCache(int node_rank, int local_rank, std::string base_path, std::string comm_id, bool load_cached_kernels): 
 node_rank(node_rank), local_rank(local_rank), nvcc_compiler(base_path, comm_id) {
-    // Load all cached kernels from the cache directory
+    // Load cached kernels if the cache directory already exists (works for read-only
+    // pre-populated caches too; creation/fallback is deferred to build() on cache miss).
     jit_dir = get_jit_dir();
-    std::filesystem::create_directories(jit_dir);
     if(load_cached_kernels) {
-        for (const auto& entry : std::filesystem::directory_iterator(jit_dir)) {
-            if (entry.path().extension() == ".so") {
-                std::string kernel_key = entry.path().stem().string();
-                kernel_cache[kernel_key] = nvcc_compiler.get_instance(entry.path().string(), kernel_key);
+        std::error_code ec;
+        if (std::filesystem::exists(jit_dir, ec) && std::filesystem::is_directory(jit_dir, ec)) {
+            for (const auto& entry : std::filesystem::directory_iterator(jit_dir, ec)) {
+                if (ec) {
+                    break;
+                }
+                std::string filename = entry.path().filename().string();
+                if (!filename.empty() && filename[0] == '.') {
+                    continue;  // Skip hidden lock and in-progress temp files
+                }
+                if (entry.path().extension() == ".so") {
+                    std::string kernel_key = entry.path().stem().string();
+                    try {
+                        kernel_cache[kernel_key] = nvcc_compiler.get_instance(entry.path().string(), kernel_key);
+                    } catch (const std::exception& e) {
+                        printf("[Warning] Skipping unreadable cached HybridEP kernel %s: %s\n",
+                               entry.path().c_str(), e.what());
+                    }
+                }
             }
         }
     }
@@ -313,7 +440,7 @@ void KernelCache::run_preprocess_kernel(
 ){
     // Generate the unique key to search the kernel in the cache
     bool enable_token_drop = fuse_permute_dispatch && non_blocking;
-    std::string preprocess_kernel_key = get_key(
+    std::string preprocess_kernel_key = "preprocess-" + get_key(
         config.hidden_dim,
         config.max_num_of_tokens_per_rank,
         config.num_of_experts_per_rank,
@@ -371,7 +498,7 @@ void KernelCache::run_dispatch_kernel(
 ){
     // Generate the unique key to search the kernel in the cache
     bool enable_token_drop = fuse_permute_dispatch && non_blocking;
-    std::string dispatch_kernel_key = get_key(
+    std::string dispatch_kernel_key = "dispatch-" + get_key(
         config.hidden_dim,
         config.max_num_of_tokens_per_rank,
         config.num_of_experts_per_rank,
@@ -428,7 +555,7 @@ void KernelCache::run_combine_kernel(
 ){
     // Generate the unique key to search the kernel in the cache
     bool enable_token_drop = fuse_unpermute_combine && non_blocking;
-    std::string combine_kernel_key = get_key(
+    std::string combine_kernel_key = "combine-" + get_key(
         config.hidden_dim,
         config.max_num_of_tokens_per_rank,
         config.num_of_experts_per_rank,
