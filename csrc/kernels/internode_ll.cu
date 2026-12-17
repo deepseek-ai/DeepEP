@@ -257,7 +257,7 @@ dispatch(void* packed_recv_x, void* packed_recv_x_scales,
          int num_tokens, int num_max_dispatch_tokens_per_rank,
          int num_topk, int num_experts, int rank, int num_ranks,
          int num_warp_groups, int num_warps_per_group,
-         bool round_scale, int phases) {
+         bool round_scale, bool swizzle_mxfp8_scales, int phases) {
     const auto sm_id = static_cast<int>(blockIdx.x);
     const auto thread_id = static_cast<int>(threadIdx.x);
     const auto warp_id = thread_id / 32, lane_id = get_lane_id();
@@ -529,7 +529,8 @@ dispatch(void* packed_recv_x, void* packed_recv_x_scales,
         const auto recv_topk_weights = kUseTopKWeights ? reinterpret_cast<int*>(packed_recv_topk_weights) + local_expert_idx * num_ranks * num_max_dispatch_tokens_per_rank : nullptr;
         const auto recv_rank_info = kUseTopKWeights ? packed_recv_rank_info + local_expert_idx * num_ranks * num_max_dispatch_tokens_per_rank : nullptr;
         const auto recv_range = packed_recv_layout_range + local_expert_idx * num_ranks;
-        const auto num_aligned_tokens = align_up<int>(num_ranks * num_max_dispatch_tokens_per_rank, 128);
+        const int capacity = num_ranks * num_max_dispatch_tokens_per_rank;
+        const auto num_aligned_tokens = kUseMXFP8 && !swizzle_mxfp8_scales ? capacity : align_up<int>(capacity, 128);
         const auto num_aligned_scales = align_up<int>(num_scales, sizeof(float) / sizeof(scale_t));
         const auto recv_x_scales = static_cast<scale_t*>(packed_recv_x_scales) + local_expert_idx * num_aligned_tokens * num_aligned_scales;
 
@@ -601,7 +602,22 @@ dispatch(void* packed_recv_x, void* packed_recv_x_scales,
                     auto scale = extract_required_scale_format<kUseUE8M0>(ld_nc_global(src_scales + lane_id + 32));
                     recv_x_scales[token_idx * token_stride + pack_idx * pack_stride + elem_idx] = scale;
                 }
-            } else if constexpr (kUseNVFP4 || kUseMXFP8) {
+            } else if constexpr (kUseMXFP8) {
+                // A packet contains four adjacent UE8M0 bytes per 128 channels in both layouts.
+                EP_STATIC_ASSERT(kHidden % 128 == 0, "MXFP8 requires complete scale packs");
+                constexpr int kNumPacks = kHidden / 128;
+                const auto src_packs = reinterpret_cast<const packed_t*>(reinterpret_cast<const uint8_t*>(src_data) + hidden_bytes);
+                auto dst_packs = reinterpret_cast<packed_t*>(recv_x_scales);
+                const int token = recv_token_begin_idx + i;
+                // Swizzled [tile, pack, 32, 4] or MN-major [pack, token], in 32-bit words.
+                const int row = swizzle_mxfp8_scales
+                    ? (token / 128) * kNumPacks * 128 + (token % 32) * 4 + (token % 128) / 32
+                    : token;
+                const int stride = swizzle_mxfp8_scales ? 128 : capacity;
+                #pragma unroll
+                for (int pack = lane_id; pack < kNumPacks; pack += 32)
+                    dst_packs[row + pack * stride] = ld_nc_global(src_packs + pack);
+            } else if constexpr (kUseNVFP4) {
                  // The physical layout is (l, rm, rk, 32, 4, 4)
                 const auto src_scales = reinterpret_cast<uint8_t*>(reinterpret_cast<uint8_t*>(src_data) + hidden_bytes);
                 const auto num_elems_per_pack = static_cast<int>(sizeof(packed_t) / sizeof(scale_t));
@@ -645,7 +661,7 @@ void dispatch(void* packed_recv_x, void* packed_recv_x_scales,
               int num_tokens, int hidden, int num_max_dispatch_tokens_per_rank,
               int num_topk, int num_experts, int rank, int num_ranks,
               bool use_fp8, bool round_scale, bool use_ue8m0,
-              bool use_nvfp4, bool use_ue8m0_for_sf, bool use_mxfp8,
+              bool use_nvfp4, bool use_ue8m0_for_sf, bool use_mxfp8, bool swizzle_mxfp8_scales,
               void* workspace, int num_device_sms,
               cudaStream_t stream, int phases) {
     constexpr int kNumMaxTopK = 11;
@@ -709,7 +725,7 @@ LAUNCH_KERNEL(&cfg, dispatch_func, \
               num_tokens, num_max_dispatch_tokens_per_rank, \
               num_topk, num_experts, rank, num_ranks, \
               num_warp_groups, num_warps_per_group, \
-              round_scale, phases); } break
+              round_scale, swizzle_mxfp8_scales, phases); } break
 
     if (topk_weights != nullptr) {
         SETUP_OVERLAP_LAUNCH_CONFIG(num_sms, num_warps * 32, stream);

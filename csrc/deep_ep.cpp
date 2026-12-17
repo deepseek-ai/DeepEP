@@ -1250,7 +1250,7 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
                              int num_max_dispatch_tokens_per_rank, int num_experts,
                              bool use_fp8, bool round_scale, bool use_ue8m0,
                              bool use_nvfp4, bool use_ue8m0_for_sf, bool use_mxfp8,
-                             bool async, bool return_recv_hook) {
+                             bool async, bool return_recv_hook, bool swizzle_mxfp8_scales) {
 #ifndef DISABLE_NVSHMEM
     EP_HOST_ASSERT(low_latency_mode);
     if (use_mxfp8) {
@@ -1329,7 +1329,13 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
         }
         packed_recv_x_scales = torch::transpose(packed_recv_x_scales.value(), 1, 2);
         packed_recv_x_scales_ptr = packed_recv_x_scales->data_ptr();
-    }else if (use_nvfp4 or use_mxfp8) {
+    } else if (use_mxfp8 and not swizzle_mxfp8_scales) {
+        // Four group-32 UE8M0 scales per word, contiguous along the token dimension.
+        const int capacity = num_ranks * num_max_dispatch_tokens_per_rank;
+        packed_recv_x_scales = torch::empty({num_local_experts, hidden / 128, capacity},
+                                            x.options().dtype(torch::kInt32)).transpose(1, 2);
+        packed_recv_x_scales_ptr = packed_recv_x_scales->data_ptr();
+    } else if (use_nvfp4 or use_mxfp8) {
         const int kNumPerChannels = use_mxfp8 ? 32 : 16;
         constexpr int NUM_SF_ELEMS_PER_PACK = 4;
         constexpr int mTileSize_dim_0 = 32;
@@ -1384,7 +1390,7 @@ Buffer::low_latency_dispatch(const torch::Tensor& x, const torch::Tensor& topk_i
                                num_tokens, hidden, num_max_dispatch_tokens_per_rank,
                                num_topk, num_experts, rank, num_ranks,
                                use_fp8, round_scale, use_ue8m0,
-                               use_nvfp4, use_ue8m0_for_sf, use_mxfp8,
+                               use_nvfp4, use_ue8m0_for_sf, use_mxfp8, swizzle_mxfp8_scales,
                                workspace, num_device_sms,
                                launch_stream, phases);
     };
@@ -1951,7 +1957,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("dispatch_pcie", &deep_ep::Buffer::dispatch_pcie)
         .def("combine_pcie", &deep_ep::Buffer::combine_pcie)
         .def("clean_low_latency_buffer", &deep_ep::Buffer::clean_low_latency_buffer)
-        .def("low_latency_dispatch", &deep_ep::Buffer::low_latency_dispatch)
+        .def("low_latency_dispatch", &deep_ep::Buffer::low_latency_dispatch,
+             py::arg("x"), py::arg("topk_idx"), py::arg("topk_weights"),
+             py::arg("cumulative_local_expert_recv_stats"), py::arg("dispatch_wait_recv_cost_stats"),
+             py::arg("x_global_scale"), py::arg("num_max_dispatch_tokens_per_rank"), py::arg("num_experts"),
+             py::arg("use_fp8"), py::arg("round_scale"), py::arg("use_ue8m0"), py::arg("use_nvfp4"),
+             py::arg("use_ue8m0_for_sf"), py::arg("use_mxfp8"), py::arg("async_finish"), py::arg("return_recv_hook"),
+             py::arg("swizzle_mxfp8_scales") = true)
         .def("low_latency_combine", &deep_ep::Buffer::low_latency_combine)
         .def("get_next_low_latency_combine_buffer", &deep_ep::Buffer::get_next_low_latency_combine_buffer);
 
