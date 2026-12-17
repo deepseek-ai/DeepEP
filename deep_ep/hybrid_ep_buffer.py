@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved
 import torch
 import os
-import shutil
 import hybrid_ep_cpp
 import warnings
 
@@ -137,12 +136,31 @@ class HybridEPBuffer:
 
     def empty_jit_cache(self):
         '''
-        Clean the cached kernel files.
+        Remove cached ``.so`` kernel files in the active JIT cache directory
+        (matching C++ ``get_jit_dir()``, i.e. only the current SM/CUDA flavor or
+        per-process directory when ``HYBRID_EP_DISABLE_CACHE=1``).
+
+        Deletes individual ``.so`` files rather than calling ``rmtree`` on the
+        directory so concurrent ranks and hidden ``.lock-*``/``.tmp-*`` files
+        are not disrupted. In shared-cache mode, call only when no concurrent
+        job requires the cached entries (or set ``HYBRID_EP_CACHE_DIR`` per job).
         '''
-        cache_dir = os.getenv("HYBRID_EP_CACHE_DIR") or os.path.expanduser("~") or "/tmp"
-        jit_cache_path = os.path.join(cache_dir, ".deepep", "hybrid_ep", "jit")
-        if os.path.exists(jit_cache_path):
-            shutil.rmtree(jit_cache_path)
+        jit_cache_path = hybrid_ep_cpp.get_jit_dir()
+        if not os.path.isdir(jit_cache_path):
+            return
+        try:
+            entries = os.listdir(jit_cache_path)
+        except OSError:
+            return
+        for name in entries:
+            if name.startswith(".") or not name.endswith(".so"):
+                continue
+            try:
+                os.unlink(os.path.join(jit_cache_path, name))
+            except FileNotFoundError:
+                pass
+            except OSError as e:
+                warnings.warn(f"[Warning] Failed to remove cached HybridEP kernel '{name}': {e}")
 
     def _expected_num_of_experts(self, num_of_experts_per_rank: int = None):
         if num_of_experts_per_rank is None:

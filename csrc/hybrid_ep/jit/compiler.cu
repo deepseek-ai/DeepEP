@@ -77,19 +77,55 @@ static std::string get_cache_flavor_tag() {
 std::string get_jit_dir() {
     std::string cache_dir = get_env("HYBRID_EP_CACHE_DIR");
     if (cache_dir.empty()) {
+        cache_dir = get_env("HOME");
+    }
+    if (cache_dir.empty()) {
         struct passwd* pw = getpwuid(getuid());
         if (pw != nullptr && pw->pw_dir != nullptr) {
             cache_dir = pw->pw_dir;
         }
-        if (cache_dir.empty()) {
-            cache_dir = "/tmp";  // Fallback 
-        }
+    }
+    if (cache_dir.empty()) {
+        cache_dir = "/tmp";  // Fallback
     }
     std::string base_jit = cache_dir + "/.deepep/hybrid_ep/jit";
     if (get_env("HYBRID_EP_DISABLE_CACHE") == "1") {
         return base_jit + "/proc-" + std::to_string(getpid());
     }
     return base_jit + "/" + get_cache_flavor_tag();
+}
+
+static bool try_ensure_writable_dir(const std::string& dir) {
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    if (ec) {
+        return false;
+    }
+    return ::access(dir.c_str(), W_OK | X_OK) == 0;
+}
+
+static std::string resolve_writable_jit_dir(const std::string& preferred_dir) {
+    if (try_ensure_writable_dir(preferred_dir)) {
+        return preferred_dir;
+    }
+    std::string tmp_base = "/tmp/.deepep/hybrid_ep/jit";
+    std::string fallback = (get_env("HYBRID_EP_DISABLE_CACHE") == "1")
+        ? (tmp_base + "/proc-" + std::to_string(getpid()))
+        : (tmp_base + "/" + get_cache_flavor_tag());
+    if (fallback != preferred_dir && try_ensure_writable_dir(fallback)) {
+        printf("[Warning] HybridEP JIT cache dir '%s' is not writable; falling back to '%s'\n",
+               preferred_dir.c_str(), fallback.c_str());
+        return fallback;
+    }
+    std::string proc_fallback = tmp_base + "/proc-" + std::to_string(getpid());
+    if (proc_fallback != preferred_dir && try_ensure_writable_dir(proc_fallback)) {
+        printf("[Warning] HybridEP JIT cache dir '%s' is not writable; falling back to '%s'\n",
+               preferred_dir.c_str(), proc_fallback.c_str());
+        return proc_fallback;
+    }
+    throw std::runtime_error(
+        "Failed to create writable HybridEP JIT cache directory (tried '" +
+        preferred_dir + "' and '" + proc_fallback + "')");
 }
 
 NVCCCompiler::NVCCCompiler(std::string base_path, std::string comm_id): 
@@ -171,20 +207,26 @@ NVCCCompiler::NVCCCompiler(std::string base_path, std::string comm_id):
   
 
 std::string NVCCCompiler::build(std::string code, std::string signature, int local_rank, int node_rank, int num_of_nodes, bool enable_permute_fusion, bool enable_token_drop) {
-    // Create the cache directory
-    std::filesystem::create_directories(jit_dir);
-
-    std::string final_path = jit_dir + "/" + signature + ".so";
     const bool use_shared_cache = (get_env("HYBRID_EP_DISABLE_CACHE") != "1");
-    if (use_shared_cache && std::filesystem::exists(final_path)) {
+    std::error_code exist_ec;
+    std::string preferred_final = jit_dir + "/" + signature + ".so";
+    // Fast path: allow cache hits from read-only pre-populated cache directories.
+    if (use_shared_cache && std::filesystem::exists(preferred_final, exist_ec)) {
+        return preferred_final;
+    }
+
+    // Cache miss: ensure a writable directory, falling back to /tmp if preferred_dir is read-only.
+    std::string build_dir = resolve_writable_jit_dir(jit_dir);
+    std::string final_path = build_dir + "/" + signature + ".so";
+    if (use_shared_cache && std::filesystem::exists(final_path, exist_ec)) {
         return final_path;
     }
 
     // Serialize concurrent cold compiles of the same kernel across ranks/processes
     // on the same filesystem so only one process invokes nvcc.
-    std::string lock_path = jit_dir + "/.lock-" + signature;
+    std::string lock_path = build_dir + "/.lock-" + signature;
     ScopedFileLock lock(lock_path);
-    if (use_shared_cache && std::filesystem::exists(final_path)) {
+    if (use_shared_cache && std::filesystem::exists(final_path, exist_ec)) {
         return final_path;
     }
 
@@ -194,14 +236,17 @@ std::string NVCCCompiler::build(std::string code, std::string signature, int loc
     auto ns  = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
     std::string tmp_suffix = signature + "-pid" + std::to_string(getpid()) + "-r" + std::to_string(local_rank) + "-n" + std::to_string(node_rank) + "-" + std::to_string(ns);
 
-    std::string source_path = jit_dir + "/.tmp-" + tmp_suffix + ".cu";
+    std::string source_path = build_dir + "/.tmp-" + tmp_suffix + ".cu";
     remove(source_path.c_str());
     {
         std::ofstream out(source_path, std::ios::binary);
         out.write(code.data(), code.size());
+        if (!out.good()) {
+            throw std::runtime_error("Failed to write JIT source file: " + source_path);
+        }
     }
 
-    std::string tmp_output_path = jit_dir + "/.tmp-" + tmp_suffix + ".so.tmp";
+    std::string tmp_output_path = build_dir + "/.tmp-" + tmp_suffix + ".so.tmp";
     remove(tmp_output_path.c_str());
 
     // Build extra define flags
@@ -343,22 +388,28 @@ std::string NVCCCompiler::get_combine_code(HybridEpConfigInstance config) {
 
 KernelCache::KernelCache(int node_rank, int local_rank, std::string base_path, std::string comm_id, bool load_cached_kernels): 
 node_rank(node_rank), local_rank(local_rank), nvcc_compiler(base_path, comm_id) {
-    // Load all cached kernels from the cache directory
+    // Load cached kernels if the cache directory already exists (works for read-only
+    // pre-populated caches too; creation/fallback is deferred to build() on cache miss).
     jit_dir = get_jit_dir();
-    std::filesystem::create_directories(jit_dir);
     if(load_cached_kernels) {
-        for (const auto& entry : std::filesystem::directory_iterator(jit_dir)) {
-            std::string filename = entry.path().filename().string();
-            if (!filename.empty() && filename[0] == '.') {
-                continue;  // Skip hidden lock and in-progress temp files
-            }
-            if (entry.path().extension() == ".so") {
-                std::string kernel_key = entry.path().stem().string();
-                try {
-                    kernel_cache[kernel_key] = nvcc_compiler.get_instance(entry.path().string(), kernel_key);
-                } catch (const std::exception& e) {
-                    printf("[Warning] Skipping unreadable cached HybridEP kernel %s: %s\n",
-                           entry.path().c_str(), e.what());
+        std::error_code ec;
+        if (std::filesystem::exists(jit_dir, ec) && std::filesystem::is_directory(jit_dir, ec)) {
+            for (const auto& entry : std::filesystem::directory_iterator(jit_dir, ec)) {
+                if (ec) {
+                    break;
+                }
+                std::string filename = entry.path().filename().string();
+                if (!filename.empty() && filename[0] == '.') {
+                    continue;  // Skip hidden lock and in-progress temp files
+                }
+                if (entry.path().extension() == ".so") {
+                    std::string kernel_key = entry.path().stem().string();
+                    try {
+                        kernel_cache[kernel_key] = nvcc_compiler.get_instance(entry.path().string(), kernel_key);
+                    } catch (const std::exception& e) {
+                        printf("[Warning] Skipping unreadable cached HybridEP kernel %s: %s\n",
+                               entry.path().c_str(), e.what());
+                    }
                 }
             }
         }

@@ -20,6 +20,8 @@
 #include "hybrid_ep_backend.cuh"
 #include "utils.cuh"
 
+std::string get_jit_dir();
+
 class NVCCCompiler{
 public:
     // Init the flags required by nvcc compiler

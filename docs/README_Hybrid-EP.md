@@ -152,6 +152,19 @@ Hybrid-EP supports [NIXL](https://github.com/ai-dynamo/nixl) (NVIDIA Inter-node 
 
 ## 🚀 Usage Guide
 
+### JIT Kernel Cache & Architecture Configuration
+
+HybridEP JIT-compiles specialized CUDA kernels on first use and caches the resulting `.so` files on disk so subsequent runs skip `nvcc` compilation. By default, `HybridEPBuffer` loads cached kernels (`load_cached_kernels=True`) from `<cache_root>/.deepep/hybrid_ep/jit/<sm_arch>_cu<cudart_ver>[_mn][_nixl]/` and compiles only for the active GPU's compute capability.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `HYBRID_EP_CACHE_DIR` | `$HOME` → `getpwuid` → `/tmp` | Root directory for cached JIT `.so` files. For large multi-node jobs, point this to node-local executable storage (e.g., `/tmp` or local NVMe; avoid `noexec` mounts such as `/dev/shm` and avoid shared network filesystems to prevent metadata/lock contention). Read-only pre-populated cache directories are supported on cache hit; on a cache miss to an unwritable path, HybridEP automatically falls back to `/tmp`. |
+| `HYBRID_EP_DISABLE_CACHE` | `0` | Set to `1` to disable cross-run/cross-rank cache sharing and isolate each process in its own `proc-<pid>` subdirectory. |
+| `HYBRID_EP_SM_ARCH` | *(auto-detect active GPU)* | Override the target SM architecture list passed to `nvcc` during JIT compilation (e.g., `10.0` or `9.0;10.0`). |
+| `HYBRID_EP_USE_ALL_SM_ARCH` | `0` | Set to `1` to compile all build-time `TORCH_CUDA_ARCH_LIST` (`SM_ARCH`) targets on JIT miss instead of only the active device SM. |
+
+To clear cached `.so` files for the current SM/CUDA flavor (without deleting the cache directory or disrupting sibling flavors), call `buffer.empty_jit_cache()`.
+
 ### Chunk Size Tuning
 
 HybridEP defaults the dispatch, combine, and metadata-preprocessing API chunk sizes to `64` tokens:
