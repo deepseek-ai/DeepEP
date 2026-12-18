@@ -87,6 +87,11 @@ public:
                 const std::vector<int64_t>& old_buffer_bytes,
                 const std::vector<int64_t>& new_buffer_bytes);
 
+    std::shared_ptr<symmetric::SymmetricMemory> get_symmetric_memory() const {
+        EP_HOST_ASSERT(not finalized);
+        return data_memory;
+    }
+
     void set_barrier_signals(void* ptr) {
         barrier_signals = ptr;
     }
