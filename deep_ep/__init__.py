@@ -27,7 +27,24 @@ def check_nccl_so():
     # PyTorch may load another NCCL library, which is different to the linked one
     with open('/proc/self/maps', 'r') as f:
         loaded_nccl_so = None
-        for so in [line.strip().split(' ')[-1] for line in f if 'libnccl' in line]:
+        for line in f:
+            if 'libnccl' not in line:
+                continue
+            # `/proc/self/maps` has six columns; only the last one is the pathname.
+            # It can contain spaces, so splitting the whole line on spaces would
+            # truncate it. A mapped file that was replaced or removed is suffixed
+            # with " (deleted)".
+            so = line.rstrip('\n').split(maxsplit=5)[-1]
+            if so.endswith(' (deleted)'):
+                so = so[:-len(' (deleted)')]
+                raise AssertionError(
+                    f'The NCCL library mapped as {so} was replaced or removed '
+                    f'while it was still mapped (shown as "(deleted)" in '
+                    f'/proc/self/maps). This usually means the NCCL library changed '
+                    f'underneath a running process (e.g. a concurrent pip install). '
+                    f'Restart with a stable NCCL installation instead of mutating a '
+                    f'live environment.'
+                )
             loaded_nccl_so = so if loaded_nccl_so is None else loaded_nccl_so
             assert so == loaded_nccl_so, f'Duplicate NCCL runtime found in the current system: {so} and {loaded_nccl_so}'
     linked_nccl_so_candidates = sorted(glob.glob(f'{find_nccl_root()}/lib/libnccl.so*'))
