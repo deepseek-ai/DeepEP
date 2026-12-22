@@ -291,7 +291,18 @@ __forceinline__ __device__ float4 ld_with_gt_pred(const float4* ptr, const int& 
     return ret;
 }
 
-#if defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 1000)
+#if defined(__CUDA_ARCH__) and (__CUDA_ARCH__ == 900)
+
+// SM90 has 128-bit vector accesses. Keep the same 32-byte layout and predicate.
+__forceinline__ __device__ longlong4_t ld_with_gt_pred(const longlong4_t* ptr, const int& lhs = 1, const int& rhs = 0, const L2CacheHint& cache_hint = L2CacheHint::kEvictFirst) {
+    longlong4_t value;
+    const auto* src = reinterpret_cast<const float4*>(ptr);
+    const float4 halves[2] = {ld_with_gt_pred(src, lhs, rhs, cache_hint),
+                              ld_with_gt_pred(src + 1, lhs, rhs, cache_hint)};
+    memcpy(&value, halves, sizeof(value));
+    return value;
+}
+#elif defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 1000)
 __forceinline__ __device__ longlong4_t ld_with_gt_pred(const longlong4_t* ptr, const int& lhs = 1, const int& rhs = 0, const L2CacheHint& cache_hint = L2CacheHint::kEvictFirst) {
     longlong4_t ret = make_longlong4_t(0, 0, 0, 0);
     asm volatile(
@@ -365,7 +376,16 @@ __forceinline__ __device__ void st_with_gt_pred(float4* ptr, const float4& value
         : "memory");
 }
 
-#if defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 1000)
+#if defined(__CUDA_ARCH__) and (__CUDA_ARCH__ == 900)
+
+__forceinline__ __device__ void st_with_gt_pred(longlong4_t* ptr, const longlong4_t& value, const int& lhs = 1, const int& rhs = 0) {
+    auto* dst = reinterpret_cast<float4*>(ptr);
+    float4 halves[2];
+    memcpy(halves, &value, sizeof(value));
+    st_with_gt_pred(dst, halves[0], lhs, rhs);
+    st_with_gt_pred(dst + 1, halves[1], lhs, rhs);
+}
+#elif defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 1000)
 
 __forceinline__ __device__ void st_with_gt_pred(longlong4_t* ptr, const longlong4_t& value, const int& lhs = 1, const int& rhs = 0) {
     asm volatile(
@@ -622,9 +642,21 @@ __device__ __forceinline__ void accumulate(float2& a, nv_bfloat162 b) {
 }
 
 __device__ __forceinline__ nv_bfloat162 cvt_rs_bf16x2(const float2& value, const uint32_t& bits) {
+#if defined(__CUDA_ARCH__) and (__CUDA_ARCH__ == 900)
+    // cvt.rs adds the random bits to the discarded mantissa and rounds on carry.
+    // The PTX operands below are (y, x), so x uses the low half of bits.
+    const auto round = [](float v, uint16_t random) {
+        const uint32_t raw = __float_as_uint(v);
+        // Canonicalize NaNs before addition; infinities and signed zeros are exact.
+        const uint16_t bf16 = (raw & 0x7fffffffu) > 0x7f800000u ? 0x7fffu : (raw + random) >> 16;
+        return __ushort_as_bfloat16(bf16);
+    };
+    return __halves2bfloat162(round(value.x, bits & 0xffffu), round(value.y, bits >> 16));
+#else
     uint32_t result;
     asm("cvt.rs.bf16x2.f32 %0, %2, %1, %3;" : "=r"(result) : "f"(value.x), "f"(value.y), "r"(bits));
     return reinterpret_cast<const nv_bfloat162&>(result);
+#endif
 }
 
 #endif
