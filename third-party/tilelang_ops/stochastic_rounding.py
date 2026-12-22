@@ -7,15 +7,26 @@ from tilelang import language as T
 import torch
 
 
-# Use the same non-saturating instruction and operand order as ptx.cuh so
-# infinities and values that round to infinity also match the RDMA kernel.
+# Match the non-saturating conversion and operand order of the RDMA kernel.
 _CONVERSION_SOURCE = r'''
 __device__ __forceinline__ unsigned int deep_ep_cvt_rs_bf16x2(
     float x, float y, unsigned int rbits) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+    // Reference the carry condition independently of the kernel's add-and-truncate path.
+    const auto round_lane = [](float v, unsigned short random) {
+        const unsigned int raw = __float_as_uint(v);
+        if (isnan(v))
+            return 0x7fffu;
+        const bool carry = (raw & 0xffffu) > (0xffffu - random);
+        return (raw >> 16) + carry;
+    };
+    return round_lane(x, rbits & 0xffffu) | (round_lane(y, rbits >> 16) << 16);
+#else
     unsigned int result;
     asm("cvt.rs.bf16x2.f32 %0, %2, %1, %3;"
         : "=r"(result) : "f"(x), "f"(y), "r"(rbits));
     return result;
+#endif
 }
 '''
 
@@ -87,7 +98,7 @@ def stochastic_round_bf16(x: torch.Tensor, self_rank: int, num_ranks: int, *,
 
     Rounding matches ``rdma_reduce_scatter_bf16``: each float4's bit patterns
     and bucket-relative index determine two distinct rounding words.
-    Requires SM100a or SM103a.
+    Uses a software reference on SM90 and native stochastic rounding on SM100a/SM103a.
     ``dump_source`` optionally saves the generated CUDA code.
     """
     if x.dtype != torch.float32 or not x.is_cuda:
