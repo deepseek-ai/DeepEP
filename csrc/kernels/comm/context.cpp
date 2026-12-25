@@ -58,8 +58,9 @@ std::tuple<int, int> get_physical_domain_size(const int64_t& nccl_comm) {
 
 std::tuple<int, int> get_logical_domain_size(const int64_t& nccl_comm, const bool& allow_hybrid_mode) {
     const auto [num_rdma_ranks, num_nvl_ranks] = get_physical_domain_size(nccl_comm);
-    return {allow_hybrid_mode ? num_rdma_ranks : 1,
-            allow_hybrid_mode ? num_nvl_ranks : num_rdma_ranks * num_nvl_ranks};
+    const auto use_hybrid_mode = allow_hybrid_mode and num_nvl_ranks > 1;
+    return {use_hybrid_mode ? num_rdma_ranks : 1,
+            use_hybrid_mode ? num_nvl_ranks : num_rdma_ranks * num_nvl_ranks};
 }
 
 std::tuple<int, int> get_gin_min_stride(const int64_t& nccl_comm) {
@@ -176,7 +177,7 @@ Context::Context(const int64_t& nccl_comm, const symmetric::shared_comm_t& share
     EP_HOST_ASSERT(rank_idx == rdma_rank_idx * num_nvl_ranks + nvl_rank_idx);
 
     // Calculate scaleout/up domain size
-    if (allow_hybrid_mode) {
+    if (allow_hybrid_mode and num_nvl_ranks > 1) {
         num_scaleout_ranks = num_rdma_ranks, num_scaleup_ranks = num_nvl_ranks;
         scaleout_rank_idx = rdma_rank_idx, scaleup_rank_idx = nvl_rank_idx;
     } else {

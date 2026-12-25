@@ -342,7 +342,7 @@ def test_dispatch_combine(buffer: deep_ep.EPBuffer, args: argparse.Namespace):
                     # With `allow_multiple_reduction`, "combine" has exactly the same number of tokens as "dispatch"
                     num_scaleup_tokens = num_scaleup_recv_tokens
                     num_scaleout_tokens = num_scaleout_send_tokens
-                    if args.allow_hybrid_mode:
+                    if buffer.allow_hybrid_mode:
                         num_reduction_read_tokens = get_unique_and_valid_dst_count(topk_idx // num_experts_per_scaleout_rank)
                     else:
                         num_reduction_read_tokens = get_unique_and_valid_dst_count(topk_idx // num_experts_per_rank)

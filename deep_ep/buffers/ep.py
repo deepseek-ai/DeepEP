@@ -294,13 +294,17 @@ class EPBuffer(BufferBase):
         self.group = group
         self.rank_idx = group.rank()
         self.num_ranks = group.size()
-        self.allow_hybrid_mode = allow_hybrid_mode
         self.allow_multiple_reduction = allow_multiple_reduction
         self.prefer_overlap_with_compute = prefer_overlap_with_compute
         self.deterministic = deterministic
         
         # Create NCCL comm handle
         self.nccl_comm_handle = comm.get_nccl_comm_handle(group)
+
+        # Hybrid mode requires intra-node NVLink peers; fall back to direct mode on 1-GPU-per-node topologies
+        _, num_nvl_ranks = _C.get_physical_domain_size(self.nccl_comm_handle.get())
+        allow_hybrid_mode = allow_hybrid_mode and num_nvl_ranks > 1
+        self.allow_hybrid_mode = allow_hybrid_mode
 
         # Calculate buffer size (already 2 MB-aligned from hint functions / calculate_ep_buffer_size)
         if num_bytes is None:
@@ -494,7 +498,7 @@ class EPBuffer(BufferBase):
         sm_write_gbs = get_sm_write_gbs() if sm_write_gbs == 0 else sm_write_gbs
         if rdma_gbs == 0 and self.num_rdma_ranks > 1:
             rdma_gbs = get_rdma_gbs()
-        if nvlink_gbs == 0:
+        if nvlink_gbs == 0 and self.num_nvlink_ranks > 1:
             nvlink_gbs = get_nvlink_gbs()
 
         # Initial count
@@ -541,7 +545,15 @@ class EPBuffer(BufferBase):
             rdma_traffic += (self.num_ranks - self.num_nvlink_ranks) / self.num_ranks
 
         # Found the bounded one
-        if self.num_scaleout_ranks > 1 and (rdma_traffic / rdma_gbs) > (nvlink_traffic / nvlink_gbs):
+        rdma_time = 0.0
+        if rdma_traffic > 0:
+            assert rdma_gbs > 0, 'Failed to detect the RDMA bandwidth'
+            rdma_time = rdma_traffic / rdma_gbs
+        nvlink_time = 0.0
+        if nvlink_traffic > 0:
+            assert nvlink_gbs > 0, 'Failed to detect the NVLink bandwidth'
+            nvlink_time = nvlink_traffic / nvlink_gbs
+        if rdma_time > nvlink_time:
             bounded_traffic, bounded_gbs = rdma_traffic, rdma_gbs
         else:
             bounded_traffic, bounded_gbs = nvlink_traffic, nvlink_gbs
