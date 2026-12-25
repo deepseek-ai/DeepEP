@@ -74,11 +74,12 @@ public:
 
         // Reserve one dedicated QP for scale-out LB prepare so it never collides with dispatch/combine on comm stream
         const auto [num_rdma_ranks, num_nvl_ranks] = comm::get_physical_domain_size(nccl_comm);
+        this->allow_hybrid_mode = allow_hybrid_mode and num_nvl_ranks > 1;
         const int num_context_qps = num_allocated_qps + (num_rdma_ranks > 1 ? 1 : 0);
         context = std::make_shared<comm::Context>(
             nccl_comm, symmetric::shared_comm_t{}, num_ranks, rank_idx,
             num_workspace_bytes, num_buffer_bytes + num_lb_buffer_bytes, 0, true,
-            allow_hybrid_mode, sl_idx, num_context_qps,
+            this->allow_hybrid_mode, sl_idx, num_context_qps,
             0, num_cpu_timeout_secs, num_gpu_timeout_secs);
         main_context = context;
         auto& workspace = *static_cast<layout::EPSignals*>(context->workspace);

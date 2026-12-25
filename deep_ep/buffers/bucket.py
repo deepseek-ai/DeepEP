@@ -274,9 +274,14 @@ class BucketBuffer(BufferBase):
         super().__init__(explicitly_destroy)
         self.nccl_comm_handles = [comm.get_nccl_comm_handle(item) for item in self.groups]
 
-        # Bandwidths for planning the hybrid pipelines
-        nvl_gbs, rdma_gbs = get_nvlink_gbs(), get_rdma_gbs()
-        assert nvl_gbs > 0 and rdma_gbs > 0, 'Failed to detect the NVLink or RDMA bandwidth'
+        # Bandwidths for planning the hybrid pipelines (only detect links used by at least one group)
+        domain_sizes = [_C.get_physical_domain_size(item.get()) for item in self.nccl_comm_handles]
+        has_rdma = any(num_rdma_ranks > 1 for num_rdma_ranks, _ in domain_sizes)
+        has_nvl = any(num_nvl_ranks > 1 for _, num_nvl_ranks in domain_sizes)
+        nvl_gbs = get_nvlink_gbs() if has_nvl else 0.0
+        rdma_gbs = get_rdma_gbs() if has_rdma else 0.0
+        assert not has_nvl or nvl_gbs > 0, 'Failed to detect the NVLink bandwidth'
+        assert not has_rdma or rdma_gbs > 0, 'Failed to detect the RDMA bandwidth'
 
         # Create CPP runtime
         self.runtime = _C.BucketBuffer(
