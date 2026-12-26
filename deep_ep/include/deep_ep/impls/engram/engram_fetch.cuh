@@ -138,7 +138,7 @@ engram_fetch_impl(
                 for (int round_idx = 0; round_idx < kNumEntriesPerToken; ++round_idx) {
                     const auto entry_idx = first_entry_idx + round_idx * kWarpSize + lane_idx;
                     const auto global_idx = entry_idx < num_entries
-                        ? __ldg(indices + layer_idx * num_entries + entry_idx)
+                        ? __ldg(indices + static_cast<int64_t>(layer_idx) * num_entries + entry_idx)
                         : -1;
                     const auto belongs_to_peer =
                         global_idx >= peer_global_idx_begin && global_idx < peer_global_idx_end;
@@ -215,7 +215,7 @@ engram_fetch_impl(
         const auto gin = comm::NCCLGin(nccl_dev_comm, nccl_window, nullptr);
 
         const auto copy_sf_entry = [&](const int layer_idx, const int entry_idx) {
-            const auto global_idx = __ldg(indices + layer_idx * num_entries + entry_idx);
+            const auto global_idx = __ldg(indices + static_cast<int64_t>(layer_idx) * num_entries + entry_idx);
             if (global_idx < 0)
                 return;
 
@@ -229,9 +229,9 @@ engram_fetch_impl(
             for (int i = 0; i < kNumVecs; ++ i)
                 values[i] = __ldg(src + i);
 
-            auto* dst = fetched_sf + layer_idx * sf_layer_stride +
-                (entry_idx / kNumEntriesPerToken) * sf_token_stride +
-                (entry_idx % kNumEntriesPerToken) * kNumSFPacks * sf_hidden_stride;
+            auto* dst = fetched_sf + static_cast<int64_t>(layer_idx) * sf_layer_stride +
+                static_cast<int64_t>(entry_idx / kNumEntriesPerToken) * sf_token_stride +
+                static_cast<int64_t>(entry_idx % kNumEntriesPerToken) * kNumSFPacks * sf_hidden_stride;
             #pragma unroll
             for (int i = 0; i < kNumVecs; ++ i) {
                 #pragma unroll
