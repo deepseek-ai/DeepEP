@@ -286,10 +286,11 @@ public:
         const auto num_qps = std::max(static_cast<int>(std::ceil(
             nic_read_mpps * 1e6f * kReadRTTSeconds / num_max_read_requests_per_qp / num_rdma_peers)), 1);
 
-        const auto num_requests = num_layers * num_max_tokens * num_entries_per_token;
-        const auto num_required_slots = math::ceil_div(num_requests, num_qps * num_rdma_peers);
+        const auto num_requests = static_cast<int64_t>(num_layers) * num_max_tokens * num_entries_per_token;
+        const auto num_required_slots = math::ceil_div<int64_t>(num_requests, num_qps * num_rdma_peers);
         if (num_required_slots > 32768) {
-            const auto num_min_qps = static_cast<int>(math::ceil_div(num_requests, 32768 * num_rdma_peers) * 1.05);
+            const auto num_min_qps = static_cast<int>(
+                math::ceil_div<int64_t>(num_requests, int64_t(32768) * num_rdma_peers) * 1.05);
             return {num_min_qps, 32768, true};
         }
 
