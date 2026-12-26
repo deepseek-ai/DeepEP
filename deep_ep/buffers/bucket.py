@@ -23,6 +23,7 @@ class BucketSession:
         self.buffer = buffer
         self.alignment = _C.get_num_rdma_alignment()
         self.num_allocated_bytes = 0
+        self._allocations: list[tuple[int, int]] = []
         self.context_idx: Optional[int] = None
         self.collective_methods = ('all_gather', 'reduce_scatter', 'all_reduce')
 
@@ -32,6 +33,7 @@ class BucketSession:
         assert not any(name in self.buffer.__dict__ for name in self.collective_methods), \
             'Nested sessions are not supported'
         self.num_allocated_bytes = 0
+        self._allocations = []
         self.context_idx = None
         for name in self.collective_methods:
             method = partial(self._collective_func, name)
@@ -69,7 +71,21 @@ class BucketSession:
         if offset + allocated_bytes > self.buffer.num_bytes:
             raise RuntimeError(f'BucketBuffer session out of storage, which has only {self.buffer.num_bytes}')
         self.num_allocated_bytes += allocated_bytes
+        self._allocations.append((offset, offset + num_bytes))
         return self.buffer.storage.narrow(0, offset, num_bytes).view(dtype)
+
+    def _is_registered(self, tensor: torch.Tensor) -> bool:
+        if tensor.device != self.buffer.storage.device:
+            return False
+        storage_begin = self.buffer.storage.data_ptr()
+        storage_end = storage_begin + self.buffer.num_bytes
+        return storage_begin <= tensor.data_ptr() < storage_end
+
+    def _find_allocation(self, offset: int, num_bytes: int) -> Optional[Tuple[int, int]]:
+        for alloc_begin, alloc_end in self._allocations:
+            if alloc_begin <= offset and offset + num_bytes <= alloc_end:
+                return alloc_begin, alloc_end
+        return None
 
     def _check_group(self, group: Optional[dist.ProcessGroup]) -> None:
         # Check only one group is used in one session.
@@ -141,6 +157,7 @@ class BucketSession:
         storage_end = storage_begin + self.buffer.num_bytes
         src_buffers = []
         dst_buffers = []
+        launch_srcs = []
         copy_tasks = []
         for src, dst in zip(srcs, dsts, strict=True):
             # Check configs
@@ -150,16 +167,32 @@ class BucketSession:
                 assert dst.nbytes * num_shards[1] == src.nbytes * num_shards[0]
 
             # Find or allocate the registered buffer
-            is_src_registered = storage_begin <= src.data_ptr() < storage_end
-            is_dst_registered = storage_begin <= dst.data_ptr() < storage_end if dst_exists else False
-            num_buffer_bytes = src.nbytes * num_shards[0]
+            is_src_registered = self._is_registered(src)
+            is_dst_registered = self._is_registered(dst) if dst_exists else False
             if is_src_registered:
                 assert src.is_contiguous(), f'{name} registered source must be contiguous'
-                offset = src.data_ptr() - storage_begin - (rank_idx % num_shards[0]) * src.nbytes
-                buffer = self.buffer.storage.narrow(0, offset, num_buffer_bytes).view(src.dtype)
-            elif is_dst_registered and not accumulate:
+                assert src.data_ptr() + src.nbytes <= storage_end, f'{name} registered source is out of buffer bounds'
+
+            num_buffer_bytes = src.nbytes * num_shards[0]
+            if is_dst_registered and not accumulate:
                 offset = dst.data_ptr() - storage_begin - (rank_idx % num_shards[1]) * dst.nbytes
+                assert 0 <= offset and offset + num_buffer_bytes <= self.buffer.num_bytes, \
+                    f'{name} registered destination is out of buffer bounds'
                 buffer = self.buffer.storage.narrow(0, offset, num_buffer_bytes).view(dst.dtype)
+            elif is_src_registered:
+                src_offset = src.data_ptr() - storage_begin
+                in_place_offset = src_offset - (rank_idx % num_shards[0]) * src.nbytes
+                alloc = self._find_allocation(src_offset, src.nbytes)
+                if alloc is not None and num_shards[0] > 1 and alloc[1] - alloc[0] != num_buffer_bytes:
+                    buffer = self._allocate(num_buffer_bytes, src.dtype)
+                else:
+                    if alloc is not None:
+                        assert alloc[0] <= in_place_offset and in_place_offset + num_buffer_bytes <= alloc[1], \
+                            f'{name} registered source must be the local rank shard of its allocation'
+                    else:
+                        assert 0 <= in_place_offset and in_place_offset + num_buffer_bytes <= self.buffer.num_bytes, \
+                            f'{name} registered source is out of buffer bounds'
+                    buffer = self.buffer.storage.narrow(0, in_place_offset, num_buffer_bytes).view(src.dtype)
             else:
                 buffer = self._allocate(num_buffer_bytes, src.dtype)
 
@@ -168,11 +201,21 @@ class BucketSession:
             if dst_exists:
                 dst_buffer = dst_buffer.view(dst.shape)
 
-            if not is_src_registered and not accept_unregistered_src:
+            if is_src_registered:
+                src_begin = src.data_ptr()
+                src_end = src_begin + src.nbytes
+                buf_begin = buffer.data_ptr()
+                buf_end = buf_begin + num_buffer_bytes
+                assert src_begin == src_buffer.data_ptr() or src_end <= buf_begin or src_begin >= buf_end, \
+                    f'{name} source overlapping with the output buffer must be the local shard'
+
+            if src.data_ptr() != src_buffer.data_ptr() and not accept_unregistered_src:
                 copy_tasks.append((src_buffer, src))
 
             src_buffers.append(src_buffer)
             dst_buffers.append(dst_buffer)
+            if accept_unregistered_src:
+                launch_srcs.append(src if is_src_registered else src.contiguous())
 
         # In-place calls output into the registered buffers
         if not dst_exists:
@@ -186,7 +229,7 @@ class BucketSession:
         if accumulate:
             handle = self._call_original(name, src_buffers, dsts=dsts, **kwargs)
         elif accept_unregistered_src:
-            handle = self._call_original(name, srcs, dsts=dst_buffers, **kwargs)
+            handle = self._call_original(name, launch_srcs, dsts=dst_buffers, **kwargs)
         else:
             handle = self._call_original(name, src_buffers, **kwargs)
         return self._wrap_handle(handle, dsts, dsts[0] if is_packed else dsts)
@@ -206,8 +249,7 @@ class BucketSession:
         is_packed, srcs, dsts = BucketBuffer._pack_tensors(srcs, dsts if dst_exists else srcs)
         accept_unregistered_src = self.buffer.contexts[self.context_idx].get_physical_domain_size()[0] == 1
 
-        storage_begin = self.buffer.storage.data_ptr()
-        storage_end = storage_begin + self.buffer.num_bytes
+        storage_end = self.buffer.storage.data_ptr() + self.buffer.num_bytes
         src_buffers, dst_buffers, copy_tasks = [], [], []
         for src, dst in zip(srcs, dsts, strict=True):
             if dst_exists:
@@ -215,10 +257,12 @@ class BucketSession:
                 assert dst.is_contiguous(), 'ring_send_recv output must be contiguous'
                 assert dst.nbytes == src.nbytes
 
-            is_src_registered = storage_begin <= src.data_ptr() < storage_end
-            is_dst_registered = dst_exists and (storage_begin <= dst.data_ptr() < storage_end)
+            is_src_registered = self._is_registered(src)
+            is_dst_registered = dst_exists and self._is_registered(dst)
             if is_src_registered:
                 assert src.is_contiguous(), 'ring_send_recv registered source must be contiguous'
+                assert src.data_ptr() + src.nbytes <= storage_end, \
+                    'ring_send_recv registered source is out of buffer bounds'
                 src_buffer = src
             elif accept_unregistered_src:
                 src_buffer = src.contiguous()
@@ -226,7 +270,12 @@ class BucketSession:
                 src_buffer = self._allocate(src.nbytes, src.dtype).view(src.shape)
                 if has_dst:
                     copy_tasks.append((src_buffer, src))
-            dst_buffer = dst if is_dst_registered else self._allocate(src.nbytes, src.dtype).view(dst.shape)
+            if is_dst_registered:
+                assert dst.data_ptr() + dst.nbytes <= storage_end, \
+                    'ring_send_recv registered destination is out of buffer bounds'
+                dst_buffer = dst
+            else:
+                dst_buffer = self._allocate(src.nbytes, src.dtype).view(dst.shape)
             src_buffers.append(src_buffer)
             dst_buffers.append(dst_buffer)
 
