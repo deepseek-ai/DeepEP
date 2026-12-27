@@ -397,6 +397,10 @@ Keep the mapping and tensor storage valid until the corresponding exchange finis
 
 `EngramBuffer` supports GPU/CPU storage and multi-layer fetches over RDMA. Use `get_storage_size_hint` and `get_theoretical_config` to size the buffer and its QPs, then `set_config` and `write` to populate the layer tables.
 
+Engram requires a working NCCL GIN backend even on a single NVLink node. Both CPU and GPU storage use GIN-only windows. A successful NCCL `all_reduce` over NVLink does not test this path. If initialization reports that GIN is unavailable, check that the process can access the RDMA devices and that NCCL can use GDAKI. Leave `EP_DISABLE_GIN` unset.
+
+With hybrid mode enabled, Engram uses NCCL's `ginMinStride` as the custom connection stride. Each rank registers one storage window per stride slot and addresses `num_ranks / ginMinStride` RDMA peers. A stride of one therefore reaches every rank without switching off hybrid mode.
+
 `fetch(indices)` takes an int32 tensor of shape `[num_layers, num_tokens, num_entries_per_token]` and returns one completion hook per layer. Call the corresponding hook before using that layer's fetched data. See [Engram tests](tests/engram/test_engram.py) for BF16, FP8, and CPU storage examples.
 
 ### Pipeline parallelism (experimental)

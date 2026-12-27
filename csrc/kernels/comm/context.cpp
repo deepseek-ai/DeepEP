@@ -121,8 +121,16 @@ Context::Context(const int64_t& nccl_comm, const symmetric::shared_comm_t& share
     // Initialize NCCL device communicator
     ncclDevCommRequirements_t reqs = NCCL_DEV_COMM_REQUIREMENTS_INITIALIZER;
     reqs.lsaMultimem = enable_lsa_multimem;
-    if (get_env("EP_DISABLE_GIN", 0) == 0) {
+    const bool disable_gin = get_env("EP_DISABLE_GIN", 0) != 0;
+    if (num_rdma_storage_bytes > 0) {
+        // Engram registers NCCL_WIN_GIN_ONLY windows even for GPU storage on a single node.
+        EP_HOST_ASSERT(not disable_gin and "Engram RDMA storage requires GIN. Unset EP_DISABLE_GIN.");
+    }
+    if (not disable_gin) {
         const auto gin_type = allow_hybrid_mode ? props.railedGinType : props.ginType;
+        if (num_rdma_storage_bytes > 0 and gin_type == NCCL_GIN_TYPE_NONE)
+            EP_HOST_UNREACHABLE("Engram requires NCCL GIN even on a single NVLink node. "
+                                "Check RDMA device access and GDAKI support for this communicator.");
         EP_HOST_ASSERT(
             gin_type != NCCL_GIN_TYPE_NONE and
             "NCCL GIN is unavailable. This is usually due to a network configuration issue, "
