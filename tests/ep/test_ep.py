@@ -69,6 +69,7 @@ def test_dispatch_combine(buffer: deep_ep.EPBuffer, args: argparse.Namespace):
     num_qps = buffer.get_theoretical_num_qps(num_sms) if args.num_qps == 0 else args.num_qps
     dist_print(f'Config:\n'
                f' > Ranks: {num_scaleout_ranks} x {num_scaleup_ranks}\n'
+               f' > Prefer overlap with compute: {buffer.prefer_overlap_with_compute}\n'
                f' > Experts: {num_topk}/{num_experts}\n'
                f' > Combine output: {combine_dtype}\n'
                f' > Tokens: {num_tokens} (max: {num_max_tokens_per_rank}), hidden: {hidden}\n'
@@ -599,7 +600,9 @@ if __name__ == '__main__':
     parser.add_argument('--defer-epilogue', type=int, default=1, help='Whether to defer epilogues in correctness tests')
     parser.add_argument('--allow-hybrid-mode', type=int, default=1, help='Whether to allow hybrid mode')
     parser.add_argument('--allow-multiple-reduction', type=int, default=1, help='Whether to allow multiple reductions')
-    parser.add_argument('--prefer-overlap-with-compute', type=int, default=0, help='Whether to prefer overlap with compute')
+    parser.add_argument('--prefer-overlap-with-compute', type=int, default=0, choices=(0, 1),
+                        help='Prefer overlap with compute (default: 0; EPBuffer defaults to 1). '
+                             'This also affects the hybrid channel limit with a fixed --num-sms.')
     parser.add_argument('--deterministic', action='store_true', help='Use deterministic algorithm')
 
     # Test settings

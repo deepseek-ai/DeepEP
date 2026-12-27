@@ -111,6 +111,13 @@ python tests/pp/test_pp.py
 
 The test scripts require NumPy and spawn local GPU workers. For multi-node tests, launch the same script on each node with a shared `MASTER_ADDR` and `MASTER_PORT`, setting `WORLD_SIZE` to the number of nodes and `RANK` to the node index. These are the conventions of `init_dist` in [deep_ep/utils/envs.py](deep_ep/utils/envs.py); adapt it to your cluster if needed. The tests default to `NCCL_IB_SL=1` and `EP_OVERRIDE_RDMA_SL=1` unless already set. Weight-prefetch and gradient-reduction tests use a single NVLink domain; PP tests require an RDMA-only group.
 
+When comparing EP bandwidth, check the overlap setting in the printed configuration. The benchmark defaults to `--prefer-overlap-with-compute 0`, while `EPBuffer` defaults to `True`. Even with a fixed SM count, disabling overlap caps hybrid dispatch at four channels per SM. To compare the two settings, run the same command on each node with `1`, then repeat with `0`:
+
+```bash
+python tests/ep/test_ep.py --num-processes 8 --num-tokens 8192 --num-topk 8 \
+    --num-sms 12 --num-qps 65 --reuse-buffer --prefer-overlap-with-compute 1
+```
+
 ## Interfaces and examples
 
 ### Buffer initialization
