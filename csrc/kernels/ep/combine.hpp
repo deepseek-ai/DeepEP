@@ -49,7 +49,8 @@ static void* launch_combine(void* x,
     if (num_scaleout_ranks > 1) {
         EP_HOST_ASSERT(num_channels % num_sms == 0 and
                        "Invalid number of channels or SMs, you may use a different SM count than dispatch");
-        EP_HOST_ASSERT(num_channels / num_sms <= 16);
+        EP_HOST_ASSERT(num_channels / num_sms <= 16 and
+                       "Hybrid combine supports at most 16 channels per SM. Increase num_sms or reuse the dispatch SM count.");
 
         num_scaleup_warps = num_forward_warps = num_channels / num_sms;
         num_warps = num_scaleup_warps + num_forward_warps;

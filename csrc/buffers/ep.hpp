@@ -476,8 +476,12 @@ public:
             if (not prefer_overlap_with_compute)
                 num_channels_per_sm = std::min<int>(num_channels_per_sm, 4);
             num_channels = num_sms * num_channels_per_sm;
-            if (get_env<int>("EP_BUFFER_DEBUG"))
-                printf("Elastic buffer uses %d channels per SM\n", num_channels_per_sm);
+            if (get_env<int>("EP_BUFFER_DEBUG")) {
+                const int num_notify_qps = cached_mode ? 0 : 1;
+                printf("Hybrid dispatch: %d channels per SM, %d QPs requested, "
+                       "%d QPs for one per channel (including %d for notify)\n",
+                       num_channels_per_sm, num_qps, num_channels + num_notify_qps, num_notify_qps);
+            }
         }
 
         // Non-hybrid mode handles
