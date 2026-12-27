@@ -574,7 +574,17 @@ class EPBuffer(BufferBase):
 
     def get_theoretical_num_qps(self, num_sms: int) -> int:
         """
-        Estimate the optimal number of RDMA QPs based on SM count and mode.
+        Estimate the number of RDMA QPs for both dispatch and combine.
+
+        Hybrid dispatch uses at most 8 channels per SM. With notify warps,
+        QP 0 is reserved for notifications, so 8 * num_sms + 1 QPs suffice
+        for a dedicated QP per channel. Combine reuses the dispatch channels
+        but can run on fewer SMs, with up to 16 channels per SM. For example,
+        64 channels distributed over 8 dispatch SMs use 16 channels per SM
+        on 4 combine SMs, subject to the shared memory limit.
+
+        The shared estimate uses the larger bound plus one notification QP.
+        A smaller allocation is valid: get_qp_mode shares QPs across channels.
 
         Arguments:
             num_sms: the number of SMs used for the dispatch/combine kernel.
