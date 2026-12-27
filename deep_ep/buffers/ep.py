@@ -468,6 +468,12 @@ class EPBuffer(BufferBase):
         Estimate the optimal number of SMs for dispatch/combine kernels based on bandwidth modeling.
         The result is cached. This assumes a balanced gate distribution.
 
+        The model normalizes traffic by the expected number of distinct destination
+        ranks per token. It estimates combine by reversing dispatch and counting
+        NVLink transfers as writes. These are sizing coefficients, not counts of
+        kernel loads and stores. In particular, the model does not account for
+        expanded expert rows or local reductions of multiple expert outputs.
+
         Arguments:
             num_experts: the number of all experts.
             num_topk: the number of top-k experts per token.
@@ -546,6 +552,12 @@ class EPBuffer(BufferBase):
         else:
             bounded_traffic, bounded_gbs = nvlink_traffic, nvlink_gbs
 
+        # Reverse the dispatch read/write roles for combine, moving the NVLink
+        # fraction back to the write side. For a single NVLink domain of N ranks
+        # and D expected destinations this gives 1/N reads and 1/D + (N-1)/N writes.
+        combine_read = sm_write - nvlink_traffic
+        combine_write = sm_read + nvlink_traffic
+
         # Calculate SM count
         # NOTES: will try to use more SMs if not overlap with compute
         num_device_sms = torch.cuda.get_device_properties('cuda').multi_processor_count
@@ -556,8 +568,8 @@ class EPBuffer(BufferBase):
                 bounded_gbs / bounded_traffic * sm_read / sm_read_gbs,
                 bounded_gbs / bounded_traffic * sm_write / sm_write_gbs,
                 # Combine
-                bounded_gbs / bounded_traffic * (sm_write - nvlink_traffic) / sm_read_gbs,
-                bounded_gbs / bounded_traffic * (sm_read + nvlink_traffic) / sm_write_gbs,
+                bounded_gbs / bounded_traffic * combine_read / sm_read_gbs,
+                bounded_gbs / bounded_traffic * combine_write / sm_write_gbs,
             )
         num_sms = align(max(4, math.ceil(num_sms * 1.3)), 4)
         num_sms = num_sms if self.prefer_overlap_with_compute else max(num_sms, 64)
@@ -567,6 +579,7 @@ class EPBuffer(BufferBase):
         if os.environ.get('EP_BUFFER_DEBUG', 0):
             print(f'EP SM approximation: '
                   f'{sm_read=}, {sm_write=}, {rdma_traffic=}, {nvlink_traffic=}, '
+                  f'{combine_read=}, {combine_write=}, '
                   f'{rdma_gbs=}, {nvlink_gbs=}, '
                   f'{num_expected_scaleout_topk=}, {num_expected_topk=}, '
                   f'{bounded_traffic=}, {bounded_gbs=}, {num_sms=}')
