@@ -195,6 +195,14 @@ public:
             }
         } else {
             comm::stream_wait(compute_stream, comm_stream);
+            if (allocate_on_comm_stream) {
+                // Outputs allocated on comm_stream are consumed on compute_stream;
+                // without record_stream, dropping them lets comm_stream reuse the
+                // memory while queued compute kernels are still reading it.
+                for (auto& t: tensors) if (t.has_value()) {
+                    t->record_stream(compute_stream);
+                }
+            }
         }
 
         // Switch back compute stream
