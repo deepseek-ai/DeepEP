@@ -14,13 +14,28 @@ def weak_lru(maxsize: Optional[int] = 128, typed: bool = False):
     """
     def wrapper(func):
 
-        @functools.lru_cache(maxsize, typed)
         def _func(_self, *args, **kwargs):
             return func(_self(), *args, **kwargs)
 
+        # Keep a single eviction budget for bounded caches.
+        make_cache = functools.lru_cache(maxsize, typed)
+        shared = make_cache(_func) if maxsize is not None else None
+        caches = {}
+
         @functools.wraps(func)
         def inner(self, *args, **kwargs):
-            return _func(weakref.ref(self), *args, **kwargs)
+            if shared is not None:
+                return shared(weakref.ref(self), *args, **kwargs)
+
+            # Drop unbounded entries with their owner. Equal instances can
+            # have different lifetimes, so use identity for the outer key.
+            key = id(self)
+            entry = caches.get(key)
+            if entry is None:
+                ref = weakref.ref(self, lambda _: caches.pop(key, None))
+                entry = caches.setdefault(key, (ref, make_cache(_func)))
+            ref, cached = entry
+            return cached(ref, *args, **kwargs)
 
         return inner
 
