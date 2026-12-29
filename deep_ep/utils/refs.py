@@ -52,51 +52,33 @@ def dispatch(x: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
         assert num_tokens == num_tokens__
         assert num_topk == num_topk_
 
-    # Prepare per-peer send buffers
-    send_x_list = []
-    send_sf_list = []
-    send_topk_idx_list = []
-    send_topk_weights_list = []
-    send_src_token_idx_list = []
-    num_send_tokens_per_rank = torch.zeros((num_ranks, ), dtype=torch.int, device=x.device)
-    for dst_rank_idx in range(num_ranks):
-        expert_start_idx = dst_rank_idx * num_experts_per_rank
-        expert_end_idx = expert_start_idx + num_experts_per_rank
+    # One row per destination deduplicates tokens that select multiple experts on
+    # the same rank. Route masked and out-of-range slots to a discarded last row.
+    dst_ranks = topk_idx.long() // num_experts_per_rank
+    dst_ranks.masked_fill_((dst_ranks < 0) | (dst_ranks >= num_ranks), num_ranks)
+    send_mask = torch.zeros((num_ranks + 1, num_tokens), dtype=torch.bool, device=x.device)
+    send_mask.scatter_(0, dst_ranks.T, True)
+    send_mask = send_mask[:num_ranks]
+    num_send_tokens_per_rank = send_mask.sum(dim=1, dtype=torch.int)
 
-        # Get the indices of tokens
-        mask_to_send = ((expert_start_idx <= topk_idx) & (topk_idx < expert_end_idx)).any(dim=1)
-        indices_to_send = mask_to_send.nonzero(as_tuple=True)[0]
-        num_send_tokens_per_rank[dst_rank_idx] = indices_to_send.numel()
-
-        # Select the data for tokens
-        x_to_send = x[indices_to_send]
-        sf_to_send = sf[indices_to_send] if use_fp8 else None
-        topk_idx_to_send = topk_idx[indices_to_send]
-        topk_weights_to_send = topk_weights[indices_to_send]
-        masked_topk_idx = torch.where((expert_start_idx <= topk_idx_to_send) & (topk_idx_to_send < expert_end_idx),
-                                      topk_idx_to_send, torch.full_like(topk_idx_to_send, -1))
-
-        send_x_list.append(x_to_send)
-        send_sf_list.append(sf_to_send)
-        send_topk_idx_list.append(masked_topk_idx)
-        send_topk_weights_list.append(topk_weights_to_send)
-        send_src_token_idx_list.append(indices_to_send)
-
-    send_x = torch.cat(send_x_list, dim=0)
-    send_sf = torch.cat(send_sf_list, dim=0) if use_fp8 else None
-    send_topk_idx = torch.cat(send_topk_idx_list, dim=0)
-    send_topk_weights = torch.cat(send_topk_weights_list, dim=0)
-    send_src_token_idx = torch.cat(send_src_token_idx_list, dim=0).to(torch.int)
+    # nonzero traverses in (destination, token) order. Gather each payload once
+    # instead of keeping a second copy in per-peer lists through the exchange.
+    peers, tokens = send_mask.nonzero(as_tuple=True)
+    send_x = x[tokens]
+    send_sf = sf[tokens] if use_fp8 else None
+    send_topk_idx = topk_idx[tokens].masked_fill_(dst_ranks[tokens] != peers[:, None], -1)
+    send_topk_weights = topk_weights[tokens]
+    send_src_token_idx = tokens.to(torch.int)
     send_src_token_idx += rank_idx * num_max_tokens_per_rank
 
     # Exchange size
     num_recv_tokens_per_rank = torch.empty((num_ranks, ), dtype=torch.int, device=x.device)
     dist.all_to_all_single(num_recv_tokens_per_rank, num_send_tokens_per_rank)
-    num_recv_tokens = int(num_recv_tokens_per_rank.sum().item())
 
     # Exchange main data
     num_send_tokens_per_rank = num_send_tokens_per_rank.tolist()
     num_recv_tokens_per_rank = num_recv_tokens_per_rank.tolist()
+    num_recv_tokens = sum(num_recv_tokens_per_rank)
     recv_x = torch.empty((num_recv_tokens, hidden), dtype=x.dtype, device=x.device)
     recv_sf = torch.empty((num_recv_tokens, hidden_sf), dtype=sf.dtype, device=x.device) if use_fp8 else None
     recv_topk_idx = torch.empty((num_recv_tokens, num_topk), dtype=topk_idx.dtype, device=x.device)
