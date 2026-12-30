@@ -60,7 +60,9 @@ DeepEP (DeepEveryParallel) is a high-performance communication library for machi
 - NVLink for intranode communication
 - RDMA network for internode communication
 
-Installation builds the host C++ extension against the CUDA and NCCL libraries. GPU kernels are compiled by DeepJIT for the current device at runtime, so installation does not require a visible GPU or `TORCH_CUDA_ARCH_LIST`. Keep the CUDA toolkit and host compiler available at runtime. Automatic bandwidth detection uses `nvidia-smi` and `ibstat`; `BucketBuffer` currently requires both NVLink and RDMA bandwidth to be detectable, even for a group using only one transport.
+Installation builds the host C++ extension against the CUDA and NCCL libraries. GPU kernels are compiled by DeepJIT for the current device at runtime, so installation does not require a visible GPU or `TORCH_CUDA_ARCH_LIST`. Keep the CUDA toolkit and host compiler available at runtime.
+
+DeepEP uses `nvidia-smi` to estimate NVLink bandwidth. For RDMA, it queries `ibstat` and falls back to Linux sysfs when a device has no usable rate. With no device specified, `get_rdma_gbs()` prefers `mlx5_0` and otherwise uses the fastest active port it can find. Passing a device name restricts the search to that device. This estimate does not affect transport selection. `BucketBuffer` currently requires both NVLink and RDMA bandwidth to be detectable, even for a group using only one transport.
 
 ### Install NCCL dependency
 
