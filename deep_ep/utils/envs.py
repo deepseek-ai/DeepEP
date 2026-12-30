@@ -4,9 +4,11 @@ import os
 import random
 import re
 import subprocess
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
 import torch
 import torch.distributed as dist
-from typing import List, Tuple
 
 # noinspection PyUnresolvedReferences
 import deep_ep._C as _C
@@ -256,27 +258,86 @@ def check_fast_rdma_atomic_support(nic_name: str = 'mlx5_0') -> bool:
         return False
 
 
+_INFINIBAND_CLASS = Path('/sys/class/infiniband')
+
+
+def _ibstat_rates() -> Dict[str, float]:
+    """Return the fastest active port rate per adapter in Gb/s."""
+    try:
+        output = subprocess.run(['ibstat'], capture_output=True, text=True, check=True).stdout
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return {}
+
+    rates = {}
+    # Each ibstat header starts a new node, including switches and routers.
+    nodes = re.split(r"^[ \t]*([^':\n]+) '([^'\n]+)'", output, flags=re.MULTILINE)
+    for kind, name, body in zip(nodes[1::3], nodes[2::3], nodes[3::3]):
+        if kind not in ('CA', 'iWARP RNIC'):
+            continue
+        for port in re.split(r'^\s*Port \d+:', body, flags=re.MULTILINE)[1:]:
+            state = re.search(r'^[ \t]*State:[ \t]*(\S*)', port, re.MULTILINE)
+            if state and state[1].lower() != 'active':
+                continue
+            match = re.search(r'^[ \t]*Rate:[ \t]*(\d+(?:\.\d+)?)(?:[ \t]+\(FDR10\))?[ \t]*$', port, re.MULTILINE)
+            if match:
+                rate = float(match[1])
+                if rate > rates.get(name, 0):
+                    rates[name] = rate
+    return rates
+
+
+def _sysfs_rate(device: Path) -> float:
+    """Read a single active link rate in Gb/s, even on hosts without ibstat."""
+    try:
+        ports = list((device / 'ports').iterdir())
+    except OSError:
+        return 0
+
+    rate = 0.0
+    for port in ports:
+        try:
+            if (port / 'state').read_text().split(':', 1)[0].strip() != '4':  # IB_PORT_ACTIVE
+                continue
+            value = (port / 'rate').read_text()  # e.g. "400 Gb/sec (4X NDR)"
+        except (OSError, UnicodeError):
+            continue
+        match = re.match(r'\s*(\d+(?:\.\d+)?)\s+Gb/sec(?:\s|$)', value)
+        if match:
+            rate = max(rate, float(match[1]))
+    return rate
+
+
 @functools.lru_cache()
-def get_rdma_gbs(nic_name: str = 'mlx5_0') -> float:
+def get_rdma_gbs(nic_name: Optional[str] = None) -> float:
     """
-    Get the RDMA bandwidth in GB/s, cached.
+    Estimate the bandwidth of one RDMA link in GB/s, cached.
 
     Arguments:
-        nic_name: the NIC device name.
+        nic_name: restrict detection to this NIC. If omitted, prefer mlx5_0 and
+            fall back to the fastest available active port on another NIC.
 
     Returns:
         gbs: the RDMA bandwidth in GB/s (0 if detection fails).
     """
-    # noinspection PyBroadException
-    try:
-        result = subprocess.run(['ibstat'], capture_output=True, text=True, check=True)
-        output = result.stdout
+    preferred = 'mlx5_0' if nic_name is None else nic_name
+    if not preferred or '/' in preferred or preferred in ('.', '..') or '\x00' in preferred:
+        raise ValueError(f'Invalid RDMA device name: {preferred!r}')
 
-        pattern = rf"CA '{nic_name}'.*?Port \d+:\s*.*?Rate:\s*(\d+)"
-        match = re.search(pattern, output, re.DOTALL)
-        assert match
-        rate = int(match.group(1))
-        return rate / 8
-    except Exception as e:
-        print(f'Failed to get RDMA connection speed: {e}')
-        return 0
+    rates = _ibstat_rates()
+    rate = rates.get(preferred) or _sysfs_rate(_INFINIBAND_CLASS / preferred)
+    if not rate and nic_name is None:
+        # Some providers expose only sysfs devices, e.g. EFA's rdmap*.
+        try:
+            for device in _INFINIBAND_CLASS.iterdir():
+                if device.name != preferred and device.name not in rates:
+                    rates[device.name] = _sysfs_rate(device)
+        except OSError:
+            pass
+        if rates:
+            preferred, rate = max(rates.items(), key=lambda item: item[1])
+
+    if not rate:
+        print(f'Failed to get RDMA connection speed for {nic_name or "any NIC"} from ibstat or sysfs')
+    elif os.environ.get('EP_BUFFER_DEBUG') == '1':
+        print(f'RDMA bandwidth estimate: {preferred} at {rate} Gb/s')
+    return rate / 8
