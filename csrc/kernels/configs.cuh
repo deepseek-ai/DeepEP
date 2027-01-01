@@ -62,6 +62,13 @@ typedef uint8_t __nv_fp8_storage_t;
 #include <nvshmem.h>
 #include <nvshmemx.h>
 #include <infiniband/mlx5dv.h>
+#if __has_include(<non_abi/device/threadgroup/nvshmemi_common_device_defines.cuh>)
 #include <non_abi/device/threadgroup/nvshmemi_common_device_defines.cuh>
+#endif
+// NVSHMEM 3.9+ moved the IBGDA transport header under non_abi/device/transport/.
+#if __has_include(<non_abi/device/transport/nvshmem_common_ibgda.h>)
+#include <non_abi/device/transport/nvshmem_common_ibgda.h>
+#else
 #include <device_host_transport/nvshmem_common_ibgda.h>
+#endif
 #endif
