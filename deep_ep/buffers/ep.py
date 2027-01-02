@@ -809,7 +809,8 @@ class EPBuffer(BufferBase):
                 async_with_compute_stream: bool = False,
                 allocate_on_comm_stream: bool = False,
                 defer_epilogue: bool = False,
-                use_fp32_output: bool = False) \
+                use_fp32_output: bool = False,
+                out: Optional[torch.Tensor] = None) \
             -> Union[Tuple[torch.Tensor, Optional[torch.Tensor], EventOverlap], EventOverlap]:
         """
         Combine (reduce) tokens from different ranks back to their original ranks.
@@ -833,6 +834,9 @@ class EPBuffer(BufferBase):
             defer_epilogue: whether to defer the reduce epilogue until `event.current_stream_wait()` is called.
                 This requires `async_with_compute_stream=True`.
             use_fp32_output: whether to output the final reduced tokens in FP32 instead of BF16.
+            out: optional contiguous, TMA-aligned CUDA tensor with the shape and dtype of `combined_x`.
+                It must be on the same device as `x` and must not overlap any inputs. If a previous event
+                is provided, `out` must be ready for writing at that event. Wait for completion before reuse.
 
         Returns:
             combined_x: the reduced token tensor, with shape `[num_combined_tokens, hidden]` and type
@@ -868,7 +872,7 @@ class EPBuffer(BufferBase):
                                                                 allocate_on_comm_stream,
                                                                 handle.do_expand,
                                                                 defer_epilogue,
-                                                                use_fp32_output)
+                                                                use_fp32_output, out)
         event_overlap = EventOverlap(event)
         if deferred_epilogue is not None:
             event_overlap.register_hook_after_wait(deferred_epilogue)

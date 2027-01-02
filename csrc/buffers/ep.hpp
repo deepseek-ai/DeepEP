@@ -829,7 +829,8 @@ public:
             const bool& allocate_on_comm_stream,
             const bool& use_expanded_layout,
             const bool& defer_epilogue,
-            const bool& use_fp32_output) const {
+            const bool& use_fp32_output,
+            const std::optional<torch::Tensor>& out) const {
         // Check SM count
         EP_HOST_ASSERT(num_sms > 0 and num_sms <= jit->device.get_num_sms());
         EP_HOST_ASSERT((num_sms > 1 or context->num_scaleout_ranks == 1 or context->num_scaleup_ranks == 1) and
@@ -880,6 +881,27 @@ public:
                 EP_HOST_ASSERT(bias.dim() == 2 and bias.is_cuda() and bias.is_contiguous());
                 EP_HOST_ASSERT(bias.scalar_type() == x.scalar_type());
                 EP_HOST_ASSERT(bias.size(0) == num_combined_tokens and bias.size(1) == hidden);
+            }
+        }
+
+        tensor_list_t tensors_to_record = {
+            x, topk_weights, bias_0, bias_1,
+            src_metadata, combined_topk_idx,
+            psum_num_recv_tokens_per_scaleup_rank,
+            token_metadata_at_forward, channel_linked_list};
+
+        // Validate the destination before switching streams or launching communication.
+        const auto output_dtype = use_fp32_output ? torch::kFloat : torch::kBFloat16;
+        if (out.has_value()) {
+            EP_HOST_ASSERT(out->device() == x.device() and out->is_contiguous());
+            EP_HOST_ASSERT(out->dim() == 2 and out->size(0) == num_combined_tokens and out->size(1) == hidden);
+            EP_HOST_ASSERT(out->scalar_type() == output_dtype and not out->is_neg() and not out->requires_grad());
+            const auto begin = reinterpret_cast<uintptr_t>(out->data_ptr());
+            EP_HOST_ASSERT(begin % kNumTMAAlignmentBytes == 0);
+            for (const auto& input: tensors_to_record) if (input.has_value()) {
+                const auto src = reinterpret_cast<uintptr_t>(input->data_ptr());
+                EP_HOST_ASSERT(begin + out->nbytes() <= src or src + input->nbytes() <= begin or
+                               out->numel() == 0 or input->numel() == 0);
             }
         }
 
@@ -940,19 +962,14 @@ public:
             use_expanded_layout, allow_multiple_reduction,
             comm_stream);
 
-        // For tensor recording
-        tensor_list_t tensors_to_record = {
-            x, topk_weights, bias_0, bias_1,
-            src_metadata, combined_topk_idx,
-            psum_num_recv_tokens_per_scaleup_rank,
-            token_metadata_at_forward, channel_linked_list};
-
         // Epilogue can be deferred, so it is a lambda
         auto epilogue = [=, this](const at::cuda::CUDAStream& stream,
                                   const std::optional<std::reference_wrapper<tensor_list_t>>& tensors_to_record_opt) {
             // Allocate output tensors
-            auto combined_x = torch::empty(
-                {num_combined_tokens, hidden}, x.options().dtype(use_fp32_output ? torch::kFloat : torch::kBFloat16));
+            auto combined_x = out.has_value() ? out.value() :
+                              torch::empty({num_combined_tokens, hidden}, x.options().dtype(output_dtype));
+            if (out.has_value() and defer_epilogue)
+                combined_x.record_stream(stream);
             auto combined_topk_weights = std::optional<torch::Tensor>();
             float* combined_topk_weights_ptr = nullptr;
             if (topk_weights.has_value()) {
